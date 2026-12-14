@@ -1,0 +1,168 @@
+# ==========================================
+# Python
+# ==========================================
+
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Python extensions
+*.so
+
+# ==========================================
+# Virtual Environments
+# ==========================================
+
+.venv/
+venv/
+env/
+ENV/
+.env
+.env.*
+
+# Keep example environment files
+!.env.example
+!.env.template
+
+# ==========================================
+# Distribution / Packaging
+# ==========================================
+
+build/
+dist/
+*.egg-info/
+.eggs/
+wheels/
+pip-wheel-metadata/
+
+# Python wheels and source distributions
+*.whl
+*.tar.gz
+
+# ==========================================
+# Package Managers
+# ==========================================
+
+# pip
+pip-log.txt
+pip-delete-this-directory.txt
+
+# Poetry
+poetry.lock
+
+# PDM
+.pdm-python
+.pdm-build/
+
+# Hatch
+.hatch/
+
+# ==========================================
+# Testing / Coverage
+# ==========================================
+
+.pytest_cache/
+.tox/
+.nox/
+.coverage
+.coverage.*
+htmlcov/
+coverage.xml
+nosetests.xml
+test-results/
+junit.xml
+
+# Hypothesis
+.hypothesis/
+
+# ==========================================
+# Type Checking / Linting
+# ==========================================
+
+.mypy_cache/
+.dmypy.json
+dmypy.json
+.pyre/
+.pytype/
+.ruff_cache/
+
+# ==========================================
+# IDEs / Editors
+# ==========================================
+
+# VS Code
+.vscode/
+
+# PyCharm / IntelliJ
+.idea/
+
+# Sublime Text
+*.sublime-workspace
+
+# Vim
+*.swp
+*.swo
+
+# ==========================================
+# Jupyter
+# ==========================================
+
+.ipynb_checkpoints/
+profile_default/
+ipython_config.py
+
+# ==========================================
+# Operating System
+# ==========================================
+
+# Windows
+Thumbs.db
+Desktop.ini
+
+# macOS
+.DS_Store
+.AppleDouble
+.LSOverride
+
+# ==========================================
+# Logs / Temporary Files
+# ==========================================
+
+*.log
+*.tmp
+*.temp
+*.bak
+*.old
+
+# ==========================================
+# Documentation Builds
+# ==========================================
+
+docs/_build/
+site/
+
+# ==========================================
+# Local Configuration / Secrets
+# ==========================================
+
+*.pem
+*.key
+secrets.json
+credentials.json
+
+# ==========================================
+# Git
+# ==========================================
+
+*.bundle
+.github/
+
+# ==========================================
+# Miscellaneous
+# ==========================================
+
+.cache/
+temp/
+tmp/
+
+    

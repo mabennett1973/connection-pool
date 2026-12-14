@@ -1,0 +1,52 @@
+[build-system]
+requires = ["setuptools>=77.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "mab73-connection-pool"
+version = "0.0.0"
+description = "TODO: Add project description"
+readme = "README.md"
+requires-python = ">=3.11"
+license = "TBC"
+authors = [
+    { name = "Mark Bennett", email = "mark@bennettuk.com" }
+]
+keywords = [
+    
+]
+
+classifiers = [
+
+]
+
+dependencies = [
+    "mab73-applogger",
+    "mab73-apperror"
+]
+
+[project.optional-dependencies]
+dev = [
+    "build",
+    "pytest",
+    "pytest-cov",
+    "mypy",
+]
+
+[project.urls]
+Homepage = "https://github.com/mabennett1973/connection-pool"
+Repository = "https://github.com/mabennett1973/connection-pool"
+Issues = "https://github.com/mabennett1973/connection-pool/issues"
+
+[tool.setuptools]
+package-dir = { "" = "src" }
+
+[tool.setuptools.packages.find]
+where = ["src"]
+include = ["mab73_connection_pool*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+python_files = ["test_*.py"]
+python_functions = ["test_*"]
+
