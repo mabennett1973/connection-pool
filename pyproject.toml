@@ -31,6 +31,8 @@ dev = [
     "pytest",
     "pytest-cov",
     "mypy",
+    "quart",
+    "websockets"
 ]
 
 [project.urls]

@@ -1,0 +1,1 @@
+"""Tests for the Quart WebSocket test server itself (smoke tests)."""
