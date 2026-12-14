@@ -422,7 +422,7 @@ class ConnectionPoolAsyncClass:
                 try:
                     self._logger.info(f'11303: Connection acquire, awaiting connection.')
                     conn_itm = await asyncio.wait_for(self._connection_pool.get(), timeout=self._max_waiting_time)
-                except asyncio.TimeoutError:
+                except asyncio.TimeoutError as error:
                     raise ConnectionPoolError(
                         message='Timeout awaiting a connection from the pool.',
                         error_code=11304,
@@ -543,6 +543,15 @@ class ConnectionPoolAsyncClass:
         if expired:
             await self._connection_close(conn_itm.get('conn'))
             conn = await self._connection_factory()
+
+            try:
+                if not await self._perform_ping(conn):
+                    raise ConnectionError('Connection ping failure')
+            except Exception as error:
+                self._logger.warning(f'11703: Replacement connection ping failed: {error}')
+                await self._connection_close(conn)
+                raise
+
             return {
                 'conn': conn,
                 'create_at': time.time(),

@@ -1,4 +1,3 @@
-import asyncio
 import threading
 import time
 
@@ -40,7 +39,6 @@ class ConnectionPoolSyncClass:
         self._max_waiting_time = max_waiting_time
         self._class_name = self.__class__.__name__
 
-        self._keepalive_task=None
         self._loaned_connections={}
         self._last_conn_used = time.time()
         self._closed_pool = True
@@ -252,7 +250,7 @@ class ConnectionPoolSyncClass:
                 loop_logger.info(f'20902: Starting pool keep alive for {no_queued_connections} pooled connections')
 
                 for _ in range(no_queued_connections):
-                    if self._keepalive_task.cancelled():
+                    if self._keepalive_stop_event.is_set():
                         loop_logger.info("20903: Keepalive task cancellation requested mid-loop for pooled")
                         return
                     
@@ -336,7 +334,7 @@ class ConnectionPoolSyncClass:
 
     
     #210xx
-    async def _perform_ping(self, conn):
+    def _perform_ping(self, conn):
         #Customise this method for bespoke ping
         return conn.ping()
 
@@ -541,9 +539,14 @@ class ConnectionPoolSyncClass:
             self._connection_close(conn_itm.get('conn'))
             conn = self._connection_factory()
 
-            if not self._perform_ping(conn_itm.get('conn')):
-                raise ConnectionError('Connection ping failure')
-            
+            try:
+                if not self._perform_ping(conn):
+                    raise ConnectionError('Connection ping failure')
+            except Exception as error:
+                self._logger.warning(f'21603: Replacement connection ping failed: {error}')
+                self._connection_close(conn)
+                raise
+
             return {
                 'conn': conn,
                 'create_at': time.time(),
