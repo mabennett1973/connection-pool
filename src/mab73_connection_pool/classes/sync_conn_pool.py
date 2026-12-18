@@ -178,32 +178,12 @@ class ConnectionPoolSyncClass:
                     }
                 )
 
-        with self._thread_lock:
-            while not self._connection_pool.empty():
-                conn_itm = self._connection_pool.get()
-                conn = conn_itm['conn']
-                try:
-                    self._connection_close(conn)
-                except Exception as error:
-                    _ = ConnectionPoolError(
-                        message='Failed to close connection from pool.',
-                        error_code=20804,
-                        error_param={
-                            'cause_error': str(error),
-                            'cause_error_type': type(error).__name__,
-                            'cause_error_param': getattr(error, 'error_param', {})
-                        },
-                        error_sensitive_param={
-                            'cause_error_sensitive_param': getattr(error, 'error_sensitive_param', {})
-                        }
-                    )
-
         try:
             self._preclose_actions()
         except Exception as error:
             _ = ConnectionPoolError(
                 message='Error executing preclose actions.',
-                error_code=20805,
+                error_code=20804,
                 error_param={
                     'cause_error': str(error),
                     'cause_error_type': type(error).__name__,
@@ -214,6 +194,25 @@ class ConnectionPoolSyncClass:
                 }
             )
 
+        with self._thread_lock:
+            while not self._connection_pool.empty():
+                conn_itm = self._connection_pool.get()
+                conn = conn_itm['conn']
+                try:
+                    self._connection_close(conn)
+                except Exception as error:
+                    _ = ConnectionPoolError(
+                        message='Failed to close connection from pool.',
+                        error_code=20805,
+                        error_param={
+                            'cause_error': str(error),
+                            'cause_error_type': type(error).__name__,
+                            'cause_error_param': getattr(error, 'error_param', {})
+                        },
+                        error_sensitive_param={
+                            'cause_error_sensitive_param': getattr(error, 'error_sensitive_param', {})
+                        }
+                    )
 
         for conn_id, conn_itm in list(self._loaned_connections.items()):
             try:
@@ -396,7 +395,7 @@ class ConnectionPoolSyncClass:
     #213xx
     def man_acquire_conn(self, closing_rqst=False):
         try:
-            if self._closed_pool and not(closing_rqst or self._connection_pool.qsize() < 1):
+            if self._closed_pool and not closing_rqst:
                 raise ConnectionError('Connection pool is closed')
             
             self._last_conn_used = time.time()

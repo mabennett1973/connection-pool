@@ -382,7 +382,7 @@ class ConnectionPoolAsyncClass:
                         self._connection_factory(),
                         timeout=self._ping_timeout
                     )
-                    if not await asyncio.wait_for(conn.ping(), timeout=3):
+                    if not await asyncio.wait_for(conn.ping(), timeout=self.ping_timeout):
                         raise ConnectionAbortedError('New connection failed ping test')
                     self._logger.warning('11105: Connection replaced OK after ping failure.')
                 except Exception:
@@ -403,7 +403,7 @@ class ConnectionPoolAsyncClass:
     #113xx
     async def man_acquire_conn(self, closing_rqst=False):
         try:
-            if self._closed_pool and not(closing_rqst or self._connection_pool.qsize() < 1):
+            if self._closed_pool and not closing_rqst:
                 raise ConnectionError('Connection pool is closed')
             self._last_conn_used = time.time()
             self._logger.info(f'11301: Connection pool, {self._connection_pool.qsize()} connections available')

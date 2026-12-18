@@ -5,19 +5,36 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "mab73-connection-pool"
 version = "0.0.0"
-description = "TODO: Add project description"
+description = "Synchronous and asynchronous connection pool library with automatic keepalive, lifecycle management, and context manager support."
 readme = "README.md"
 requires-python = ">=3.11"
-license = "TBC"
+license = "LGPL-3.0-or-later"
+license-files = ["LICENSE", "LICENSES/*"]
 authors = [
     { name = "Mark Bennett", email = "mark@bennettuk.com" }
 ]
 keywords = [
-    
+    "connection-pool",
+    "pooling",
+    "websocket",
+    "http",
+    "database",
+    "async",
+    "synchronous",
+    "keepalive",
 ]
 
 classifiers = [
-
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Topic :: Software Development :: Libraries :: Python Modules",
+    "Topic :: System :: Networking",
 ]
 
 dependencies = [
@@ -51,4 +68,3 @@ include = ["mab73_connection_pool*"]
 testpaths = ["tests"]
 python_files = ["test_*.py"]
 python_functions = ["test_*"]
-
