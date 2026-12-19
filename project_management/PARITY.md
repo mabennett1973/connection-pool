@@ -59,7 +59,76 @@ and/or §14, and are treated as intentional design decisions.
   `except asyncio.CancelledError: pass` in the post-ping block
   (`async_conn_pool.py:318`) with no sync equivalent (threads cannot be cancelled) —
   inherent consequence.
-- **Mark Comment:** Needs further explanation. Agent to add more detail of issue and options so user can decide if this is a bug.
+- **Mark Comment:** Further to the detailed explanation below, create a new BUG-020 to implement Option 3 (Best-effort close + re-raise).
+
+#### PAR-003 — Detailed analysis (added 2026-12-19)
+
+**Detailed analysis:**
+
+The `except asyncio.CancelledError: pass` at `async_conn_pool.py:318` sits in the post-ping
+block (lines 308–317), which is responsible for either pinging a connection, closing it (if
+the pool is full), or returning it to the pool via `await self._connection_pool.put(conn_itm)`.
+By the time this block executes, the connection has already been removed from the pool at line
+262 (`get_nowait()`). If `task.cancel()` is called during any of the `await` points in this
+block (the ping, the close, or the put), the `CancelledError` is raised and silently swallowed
+by the `pass`. The connection in `conn_itm` is now in limbo — removed from the pool, not
+closed, not returned — a resource leak. Critically, because the cancellation is consumed (not
+re-raised), the task does **not** exit; the for-loop continues,
+`self._keepalive_task.cancelled()` at line 257 returns `False` (the task is still running, not
+completed), and the keepalive task keeps operating on a pool that `_close_pool` is
+simultaneously draining. This can cause `_close_pool`'s
+`await asyncio.wait_for(self._keepalive_task, timeout=self._close_timeout)` (line 160) to time
+out, logging warning 10802 and proceeding with the task still alive in the background. Without
+the inner handler, the `CancelledError` would propagate to the outer
+`except asyncio.CancelledError` at line 334, log "10910: cancelled cleanly," and exit the task
+immediately — the connection would still be leaked, but the shutdown would be clean and the
+task would not race with pool close. The sync version has no equivalent problem because
+`threading.Event` is a cooperative stop signal: the thread cannot be interrupted mid-statement,
+so the post-ping block always completes (connection is put back or closed), and the thread
+exits at the next `self._keepalive_stop_event.is_set()` check (line 252). The sync `finally`
+block (line 331) guarantees the "stopped" log regardless of exit path.
+
+**Options:**
+
+1. **Leave as-is.** The race window is narrow (cancellation must land during one of three
+   specific `await` calls in the post-ping block), and during pool close the connections are
+   being drained anyway. The leaked connection's socket will eventually be GC'd. Trade-off:
+   silent resource leak, potential `_close_pool` timeout (warning 10802), and a background
+   task racing with shutdown logic. Acceptable only if the pool is short-lived or the ping
+   interval is long relative to the close timeout.
+
+2. **Add logging to the `pass`.** Change to
+   `except asyncio.CancelledError: self._logger.info("10909: Keepalive cancelled mid post-ping, conn leaked")`.
+   Trade-off: makes the leak visible in logs for diagnosis, but doesn't fix the leak or the
+   swallowed-cancellation problem. Minimal code change, zero behavioural risk.
+
+3. **Best-effort close + re-raise.** Replace the `pass` with a best-effort
+   `await asyncio.shield(self._connection_close(conn=conn_itm['conn']))` (wrapped in its own
+   try/except to handle re-cancellation), then `raise` to let the outer handler at line 334
+   catch it and exit cleanly. Trade-off: fixes both the connection leak and the
+   swallowed-cancellation problem. Slightly more complex; `asyncio.shield` adds a micro-task,
+   and if the close itself fails the connection is still leaked (but now logged). This is the
+   most correct fix.
+
+4. **Return the connection to the pool before the `pass`.** If the cancellation occurs after
+   the ping succeeded but before the `put`, re-queue the connection. Trade-off: harder to
+   implement correctly because you can't tell *which* await was interrupted without
+   restructuring the block into smaller try/except segments. Also, putting a connection back
+   into a pool that's being closed is arguably worse than closing it.
+
+**Recommendation:**
+
+This is a **low-severity bug**, not a design necessity. The `pass` was likely added to prevent
+the `CancelledError` from being caught by the `except Exception` handler at line 320 (which
+would be incorrect, since `CancelledError` inherits from `BaseException` in Python 3.9+ and
+wouldn't match `Exception` anyway — so the handler is actually redundant for that purpose).
+The real intent was probably to allow a clean task exit, but the `pass` achieves the opposite:
+it keeps the task alive. **Option 3** (best-effort close via `asyncio.shield` + re-raise) is
+the correct fix: it ensures the connection is not leaked, allows the outer handler to log the
+clean cancellation, and prevents the `_close_pool` timeout race. If a minimal change is
+preferred for now, **Option 2** (add logging) is a safe interim step that at least makes the
+leak observable. The sync version needs no change — its cooperative-stop model inherently
+avoids this class of problem.
 
 ### PAR-004 — Context manager protocol
 - **Sync:** `__enter__` / `__exit__` · **Async:** `__aenter__` / `__aexit__`
@@ -213,7 +282,60 @@ Not listed in `technical_description.md` §2.2. Primary review targets.
   (`...sync_conn_pool_keepalive`) than every other sync pool line; log filtering /
   correlation differs between the classes.
 - **Potential issue?** Minor — observability inconsistency.
-- **Mark Comment:** Needs further explanation. Is this a new logger as it is inside the separate thread (prevents logger concurrency issues).
+- **Mark Comment:** Further to the analysis below, add new BUG-021 to remove the extra logger identity.
+
+#### PAR-020 — Detailed analysis (added 2026-12-19)
+
+**Answer to Mark's question:**
+
+No — it is **not** necessary for thread-safety. Python's `logging.Logger` (and by
+extension `LoggerAdapter`) is already thread-safe: `Logger._log()` acquires
+`self.manager.threadLock` (a `threading.RLock`) before emitting to handlers, so concurrent
+`info()`/`warning()` calls from multiple threads are safe. The separate logger is a
+**harmless design choice** (likely to separate keepalive log messages under a distinct
+logger name for filtering), not a concurrency workaround. It is inconsistent with the async
+version but causes no functional problem.
+
+**Detailed analysis:**
+
+1. `AppLogger` is a `logging.LoggerAdapter` wrapping a standard `logging.Logger` obtained
+   via `logging.getLogger(name)`. The underlying `Logger` uses an internal `threading.RLock`
+   (`manager.threadLock`) in `_log()` to serialise handler emission — guaranteed by the
+   CPython standard library.
+
+2. The two loggers have different names, so they are distinct `logging.Logger` singletons:
+   - `self._logger` → name = `self._class_name` (e.g. `"MyPoolClass"`)
+   - `loop_logger` → name = `f"{__name__}_keepalive"` (e.g.
+     `"mab73_connection_pool.classes.sync_conn_pool_keepalive"`)
+
+3. `AppLogger._configure()` is not itself thread-safe (it mutates `logger.handlers` without
+   a lock), but this is only called during `__init__`/`reconfigure()`. Since the keepalive
+   logger is created once at thread start with a unique name, it never races with the main
+   logger's configuration.
+
+4. The async version uses `self._logger` throughout `_keepalive`, confirming the separate
+   logger is not a requirement of the keepalive pattern itself.
+
+5. The keepalive thread is created once per pool lifetime, so `loop_logger` is
+   instantiated exactly once — no repeated handler creation.
+
+**Impact:**
+
+- **Log filtering:** Keepalive messages appear under a different logger name. An operator
+  configuring a filter by logger name must target the `*_keepalive` name rather than the
+  class name.
+- **Correlation:** All other pool operations log under the class-name logger; keepalive
+  logs are in a separate channel. Minor inconsistency.
+- **No functional bug:** No data loss, no missed logs, no race condition. The only cost is
+  a second `StreamHandler` and a slightly different log-line prefix.
+
+**Recommendation:**
+
+Low priority — either is acceptable. For parity with the async version, the sync
+`_keepalive` could be changed to use `self._logger`. However, if the intent is to keep
+background keepalive chatter separable from foreground pool operations, the current
+approach is defensible. In that case, a brief comment explaining the rationale would
+prevent future confusion. **Not a bug; no urgency to change.**
 
 ### PAR-021 — `_keepalive_thread` type annotation is inaccurate
 - **Sync:** `self._keepalive_thread: threading.Thread = None` (`sync_conn_pool.py:47`) —
@@ -323,7 +445,7 @@ No functional impact. Listed so the review is complete.
   (`sync_conn_pool.py:169`) refers to a **thread**.
 - **Async:** code 10804 has the same wording, which is correct there
   (`async_conn_pool.py:167`).
-- **Mark Comment:** Use thread for async.
+- **Mark Comment:** Use thread for sync.
 
 ### PAR-034 — Final "pool closed" log code
 - **Sync:** `20808` (`sync_conn_pool.py:236`).
@@ -387,9 +509,16 @@ and may warrant separate consideration.
 | PAR-006 | BUG-008 (OPEN) |
 | PAR-012 | BUG-007 (OPEN) |
 | PAR-013 | BUG-009 (OPEN) |
-
-Items **PAR-014, PAR-015, PAR-027, PAR-035, PAR-036, PAR-039** are **not yet** in the
-debug log; they are candidates for logging if Mark confirms them as latent issues.
+| PAR-014, PAR-015, PAR-036 | BUG-010 (OPEN) |
+| PAR-016, PAR-017 | BUG-011 (OPEN) |
+| PAR-018 | BUG-012 (OPEN) |
+| PAR-019 | BUG-013 (OPEN) |
+| PAR-021 | BUG-014 (OPEN) |
+| PAR-026 | BUG-015 (OPEN) |
+| PAR-027 | BUG-016 (OPEN) |
+| PAR-035 | BUG-017 (OPEN) |
+| PAR-037 | BUG-018 (OPEN) |
+| PAR-039 | BUG-019 (OPEN) |
 
 ## Areas not covered by this comparison
 
