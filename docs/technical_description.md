@@ -144,7 +144,7 @@ attributes prefixed with `_`) is internal and may change without notice.
 | `stop()` | sync | `async` | Shut the pool down: stop keepalive, close all pooled and loaned connections, clear state. |
 | `__enter__` / `__exit__` | — | — | Sync context manager; calls `start()` / `stop()`. |
 | `__aenter__` / `__aexit__` | — | — | Async context manager; calls `start()` / `stop()`. |
-| `check_pool_open()` | — | `async` | (Async only) Returns `True` if the pool is open and has at least one connection. |
+| `check_pool_open()` | — | `async` | (Async only) Returns `True` if the pool is open (not closed); `False` once `stop()`/`_close_pool` has begun. Does not check the connection count. |
 
 ### 4.2 Connection acquisition
 
@@ -256,7 +256,7 @@ rather than putting it back in the queue — the correct behaviour during shutdo
 
 ### 6.1 Construction
 
-`__init__` stores the configuration, sets `_closed_pool = False`, initialises
+`__init__` stores the configuration, sets `_closed_pool = True`, initialises
 `_loaned_connections = {}`, and exposes any extra keyword arguments as `self._<name>` — but
 only if that attribute does not already exist on the instance (so internal state can never be
 accidentally overwritten by a keyword argument).
@@ -276,8 +276,9 @@ connection, decides whether to keep, replace, or close it:
 
 1. **Standby check** — if `standby_time` is set and the pool has not handed out a connection
    for `standby_time` seconds (tracked by the pool-level `_last_conn_used` timestamp), close
-   the connection. If the pool drops below `min_connections`, a supplementary connection is
-   created to top it up.
+   the connection. The pool is **not** topped back up to `min_connections` after a standby
+   close (this keeps the pool small under light load); connections are recreated on demand
+   as subsequent acquire requests arrive.
 2. **Null check** — replace any `None` entries with a fresh connection.
 3. **Lifetime check** — if `max_lifetime` is set and the connection is older than
    `max_lifetime`, replace it.
@@ -501,7 +502,7 @@ Constructor parameters (identical names in both classes; defaults differ — see
 
 | Parameter | Type | Default (Sync) | Default (Async) | Notes |
 |---|---|---|---|---|
-| `min_connections` | `int` | 3 | 3 | Created at start; topped up after standby closes. |
+| `min_connections` | `int` | 3 | 3 | Created at start; not topped up after standby closes (recreated on demand). |
 | `max_connections` | `int` | 5 | 6 | Queue `maxsize`; also the cap on supplementary creation. |
 | `ping_interval` | `int` | 300 | 120 | Keepalive period in seconds. `0` (or non-`int`) disables keepalive. |
 | `ping_timeout` | `int` | 5 | 5 | Passed to ping waits where applicable. |
@@ -516,8 +517,9 @@ Constructor parameters (identical names in both classes; defaults differ — see
 - Set `ping_interval` below the server's idle-disconnect timeout so keepalive fires first.
 - Set `max_lifetime` to force periodic reconnection (useful for load-balanced or
   token-expiring backends).
-- Set `standby_time` only if you want the pool to shrink to nothing when idle; note that
-  `min_connections` top-up still applies after a standby close.
+- Set `standby_time` only if you want the pool to shrink to nothing when idle; note that the
+  pool is **not** topped back up to `min_connections` after a standby close — connections are
+  recreated on demand as acquire requests arrive.
 - Increase `max_waiting_time` if callers should queue longer before failing under load.
 
 ---

@@ -19,12 +19,12 @@ class ConnectionPoolSyncClass:
     def __init__(
         self,
         min_connections=3,
-        max_connections=5,
-        ping_interval=300,
+        max_connections=6,
+        ping_interval=120,
         ping_timeout=5,
         close_timeout=5,
-        standby_time=None,
-        max_lifetime=None,
+        standby_time=600,
+        max_lifetime=300,
         max_waiting_time=500,
         **kwargs
         
@@ -216,7 +216,7 @@ class ConnectionPoolSyncClass:
 
         for conn_id, conn_itm in list(self._loaned_connections.items()):
             try:
-                self._logger.warning(f'20806 Closing loaned connection from {self._connection_close.__qualname__.split('.')[0]}.')
+                self._logger.warning(f'20806 Closing loaned connection from {self._connection_close.__qualname__.split(".")[0]}.')
                 self._loaned_connections.pop(conn_id, None)
                 self._connection_close(conn_itm['conn'])
             except Exception as error:
@@ -374,7 +374,15 @@ class ConnectionPoolSyncClass:
             finally:
                 try:
                     conn = self._connection_factory(http_rspns_code=http_rspns_code)
-                    if not conn.ping():
+                    try:
+                        ping_ok = self._perform_ping(conn)
+                    except Exception:
+                        ping_ok = False
+                    if not ping_ok:
+                        try:
+                            self._connection_close(conn=conn)
+                        except Exception:
+                            pass
                         raise ConnectionAbortedError('New connection failed ping test')
                     self._logger.warning('21105: Connection replaced OK after ping failure.')
                 except Exception:
@@ -472,7 +480,7 @@ class ConnectionPoolSyncClass:
                 if conn_itm:
                     self._connection_pool.put(conn_itm)
                 else:
-                    self._logger.warning('921404: Connection item not available in loaned pool.')
+                    self._logger.warning('21404: Connection item not available in loaned pool.')
         finally:
             self._logger.info(f'21405: Connection pool, {self._connection_pool.qsize()} connections available.')
 

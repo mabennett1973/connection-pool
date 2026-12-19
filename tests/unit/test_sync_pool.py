@@ -191,6 +191,12 @@ def test_ping_check_replacement_ping_failure_raises():
     with pytest.raises(ConnectionError):
         pool._ping_check(old_conn)
     assert old_conn.closed is True
+    # A replacement was created and its (raising) ping was attempted...
+    assert len(pool.created_connections) == 1
+    replacement = pool.created_connections[0]
+    assert replacement.ping_count == 1
+    # ...and the failed replacement is closed, not leaked (BUG-006).
+    assert replacement.closed is True
 
 
 # ---------------------------------------------------------- ensure alive

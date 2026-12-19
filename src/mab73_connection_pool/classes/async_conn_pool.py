@@ -92,7 +92,7 @@ class ConnectionPoolAsyncClass:
             
   
     #104xx
-    async def _connection_factory(self):
+    async def _connection_factory(self, http_rspns_code=None):
         #Customise this method
         conn = None
         await self._conn_processor(conn=conn)
@@ -157,7 +157,7 @@ class ConnectionPoolAsyncClass:
         if self._keepalive_task:
             try:
                 self._keepalive_task.cancel()
-                await asyncio.wait_for(self._keepalive_task, timeout=5)
+                await asyncio.wait_for(self._keepalive_task, timeout=self._close_timeout)
             except asyncio.TimeoutError:
                 self._logger.warning("10802: Timeout waiting for connection pool keepalive task to stop.")
             except asyncio.CancelledError:
@@ -218,7 +218,7 @@ class ConnectionPoolAsyncClass:
 
         for conn_id, conn_itm in list(self._loaned_connections.items()):
             try:
-                self._logger.info(f'10808: Closing loaned connection {conn_id} from {self._connection_close.__qualname__.split('.')[0]}.')
+                self._logger.info(f'10808: Closing loaned connection {conn_id} from {self._connection_close.__qualname__.split(".")[0]}.')
                 self._loaned_connections.pop(conn_id, None)
                 await self._connection_close(conn_itm['conn'])
             except asyncio.TimeoutError:
@@ -379,10 +379,18 @@ class ConnectionPoolAsyncClass:
             finally:
                 try:
                     conn = await asyncio.wait_for(
-                        self._connection_factory(),
+                        self._connection_factory(http_rspns_code=http_rspns_code),
                         timeout=self._ping_timeout
                     )
-                    if not await asyncio.wait_for(conn.ping(), timeout=self.ping_timeout):
+                    try:
+                        ping_ok = await asyncio.wait_for(self._perform_ping(conn), timeout=self._ping_timeout)
+                    except Exception:
+                        ping_ok = False
+                    if not ping_ok:
+                        try:
+                            await asyncio.wait_for(self._connection_close(conn=conn), timeout=self._close_timeout)
+                        except Exception:
+                            pass
                         raise ConnectionAbortedError('New connection failed ping test')
                     self._logger.warning('11105: Connection replaced OK after ping failure.')
                 except Exception:
@@ -448,7 +456,7 @@ class ConnectionPoolAsyncClass:
                 }
             ) from error
         
-        self._logger.info(f'11306: >>>>Acquire a connection for {self._class_name}: {id(conn_itm['conn'])}')
+        self._logger.info(f'11306: >>>>Acquire a connection for {self._class_name}: {id(conn_itm["conn"])}')
         async with self._loaned_conn_lock:
             self._loaned_connections.update({id(conn_itm['conn']): conn_itm})
         return conn_itm['conn']

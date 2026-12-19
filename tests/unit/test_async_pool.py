@@ -241,9 +241,21 @@ def test_async_ping_check_replacement_ping_failure_raises():
         pool = FailingFactoryPool(ping_interval=0)
         old_conn = AsyncFakeConnection(0)
         old_conn.ping_raises = ConnectionError("dead")
-        with pytest.raises(ConnectionError):
+        with pytest.raises(ConnectionError) as exc_info:
             await pool._ping_check(old_conn)
+        # The old connection is closed and a replacement is attempted...
         assert old_conn.closed is True
+        assert len(pool.created_connections) == 1
+        replacement = pool.created_connections[0]
+        # ...and its ping is actually performed (proves the replacement path ran,
+        # not an unrelated AttributeError).
+        assert replacement.ping_count == 1
+        # The specific "unable to replace" error is raised, not a generic one.
+        assert str(exc_info.value) == (
+            "Connection ping test failure, unable to replace connection"
+        )
+        # The failed replacement is closed, not leaked (BUG-006).
+        assert replacement.closed is True
 
     asyncio.run(run())
 
