@@ -91,7 +91,7 @@ class RecordingAsyncPool(ConnectionPoolAsyncClass):
         self.fail_factory = False
         super().__init__(**kwargs)
 
-    async def _connection_factory(self):
+    async def _connection_factory(self, http_rspns_code=None):
         if self.fail_factory:
             raise ConnectionError("simulated factory failure")
         conn = AsyncFakeConnection(len(self.created_connections))

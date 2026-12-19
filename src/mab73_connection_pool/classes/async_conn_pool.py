@@ -10,7 +10,7 @@ from .conn_pool_error import ConnectionPoolError
 class ConnectionPoolAsyncClass:
     """
     The following methods are to be customised in a child class:
-        async def _connection_factory(self) -> conn #Generate a conn
+        async def _connection_factory(self, http_rspns_code=None) -> conn #Generate a conn
         async def _connection_close(self, conn) -> None #Close a conn
         async def _conn_processor(self, conn) -> None #Perform setup on new conn
         async def _perform_ping(self, conn) -> conn #Perform ping test on conn, return original or new

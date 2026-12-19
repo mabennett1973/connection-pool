@@ -10,7 +10,7 @@ from .conn_pool_error import ConnectionPoolError
 class ConnectionPoolSyncClass:
     """
     The following methods are to be customised in a child class:
-        def _connection_factory(self) -> conn #Generate a conn
+        def _connection_factory(self, http_rspns_code=None) -> conn #Generate a conn
         def _connection_close(self, conn) -> None #Close a conn
         def _conn_processor(self, conn) -> None #Perform setup on new conn
         def _perform_ping(self, conn) -> conn #Perform ping test on conn, return original or new
@@ -48,7 +48,7 @@ class ConnectionPoolSyncClass:
         self._keepalive_stop_event = threading.Event()
         self._thread_lock = threading.Lock()
 
-        self._logger = AppLogger(self.__class__.__name__)
+        self._logger = AppLogger(self._class_name)
 
         for key, value in kwargs.items():
             if not hasattr(self, key):
@@ -79,7 +79,7 @@ class ConnectionPoolSyncClass:
             self._logger.info('20301: Connection pool context exited OK.')
         except Exception as error:
             _ = ConnectionPoolError(
-                message='Pool connection base context closure failure.',
+                message='Connection base context closure failure.',
                 error_code=20302,
                 error_param={
                     'cause_error': str(error),
@@ -166,7 +166,7 @@ class ConnectionPoolSyncClass:
                 self._logger.info("20802: Connection pool keepalive thread stopped.")
             except Exception as error:
                 _ = ConnectionPoolError(
-                    message='Failed to cancel keep alive task for connection pool.',
+                    message='Failed to cancel keep alive thread for connection pool.',
                     error_code=20803,
                     error_param={
                         'cause_error': str(error),
@@ -216,7 +216,7 @@ class ConnectionPoolSyncClass:
 
         for conn_id, conn_itm in list(self._loaned_connections.items()):
             try:
-                self._logger.warning(f'20806 Closing loaned connection from {self._connection_close.__qualname__.split(".")[0]}.')
+                self._logger.warning(f'20806: Closing loaned connection {conn_id} from {self._connection_close.__qualname__.split(".")[0]}.')
                 self._loaned_connections.pop(conn_id, None)
                 self._connection_close(conn_itm['conn'])
             except Exception as error:
@@ -453,7 +453,7 @@ class ConnectionPoolSyncClass:
             ) from error
 
 
-        self._logger.info(f'21306: >>>>Connection pool, acquire a connection for {self.__class__.__name__}.')
+        self._logger.info(f'21306: >>>>Connection pool, acquire a connection for {self._class_name}: {id(conn_itm["conn"])}')
         with self._thread_lock:
             self._loaned_connections.update({id(conn_itm['conn']): conn_itm})
         return conn_itm['conn']
@@ -461,7 +461,7 @@ class ConnectionPoolSyncClass:
 
     #214xx
     def man_relinquish_conn(self, conn):
-        self._logger.info(f'21401: <<<<Connection pool, relinquish a connection for {self.__class__.__name__}')
+        self._logger.info(f'21401: <<<<Connection pool, relinquish a connection for {self._class_name}.')
         try:
             with self._thread_lock:
                 conn_itm = self._loaned_connections.pop(id(conn), None)

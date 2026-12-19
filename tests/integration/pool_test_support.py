@@ -128,7 +128,7 @@ class AsyncWebSocketPool(ConnectionPoolAsyncClass):
         self._recv_timeout = recv_timeout
         super().__init__(server_url=server_url, **kwargs)
 
-    async def _connection_factory(self):
+    async def _connection_factory(self, http_rspns_code=None):
         return await AsyncWebSocketConnection.create(
             self._server_url, self._token, self._recv_timeout
         )

@@ -24,7 +24,7 @@ def test_init_defaults():
     assert pool._closed_pool is True
     assert pool._connection_pool.empty()
     assert pool._min_connections == 3
-    assert pool._max_connections == 5
+    assert pool._max_connections == 6
 
 
 def test_init_kwargs_exposed_as_attributes():

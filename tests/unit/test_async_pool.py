@@ -232,8 +232,8 @@ def test_async_ping_check_dict_error_code_treated_as_failure():
 
 def test_async_ping_check_replacement_ping_failure_raises():
     class FailingFactoryPool(RecordingAsyncPool):
-        async def _connection_factory(self):
-            conn = await super()._connection_factory()
+        async def _connection_factory(self, http_rspns_code=None):
+            conn = await super()._connection_factory(http_rspns_code)
             conn.ping_raises = ConnectionError("replacement dead")
             return conn
 
@@ -304,8 +304,8 @@ def test_async_ensure_alive_replaces_aged_connection():
 
 def test_async_ensure_alive_replacement_ping_failure_raises():
     class FailingFactoryPool(RecordingAsyncPool):
-        async def _connection_factory(self):
-            conn = await super()._connection_factory()
+        async def _connection_factory(self, http_rspns_code=None):
+            conn = await super()._connection_factory(http_rspns_code)
             conn.ping_raises = ConnectionError("replacement dead")
             return conn
 

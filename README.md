@@ -139,12 +139,12 @@ Both pool classes accept the following parameters:
 | Parameter | Type | Default (Sync) | Default (Async) | Description |
 |-----------|------|----------------|-----------------|-------------|
 | `min_connections` | int | 3 | 3 | Minimum connections to create at startup |
-| `max_connections` | int | 5 | 6 | Maximum connections in the pool |
-| `ping_interval` | int | 300 | 120 | Seconds between keepalive pings (0 to disable) |
+| `max_connections` | int | 6 | 6 | Maximum connections in the pool |
+| `ping_interval` | int | 120 | 120 | Seconds between keepalive pings (0 to disable) |
 | `ping_timeout` | int | 5 | 5 | Seconds to wait for ping response |
 | `close_timeout` | int | 5 | 5 | Seconds to wait for connection close |
-| `standby_time` | int/None | None | 600 | Close idle connections after this many seconds |
-| `max_lifetime` | int/None | None | 300 | Replace connections after this many seconds |
+| `standby_time` | int/None | 600 | 600 | Close idle connections after this many seconds |
+| `max_lifetime` | int/None | 300 | 300 | Replace connections after this many seconds |
 | `max_waiting_time` | int | 500 | 500 | Seconds to wait for a connection when pool is exhausted |
 
 ### Custom Keyword Arguments

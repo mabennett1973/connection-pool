@@ -75,11 +75,9 @@ Key structural differences between the two:
 | Context manager | `__enter__` / `__exit__` | `__aenter__` / `__aexit__` |
 | `start` / `stop` | synchronous | `async` |
 | `check_pool_open()` | not present | `async` method |
-| `_connection_factory` signature | `(self, http_rspns_code=None)` | `(self)` |
-| Default `max_connections` | 5 | 6 |
-| Default `ping_interval` | 300 | 120 |
-| Default `standby_time` | `None` | 600 |
-| Default `max_lifetime` | `None` | 300 |
+
+Constructor defaults and the `_connection_factory` signature are identical in both
+classes (see §5.1 and §11).
 
 ### 2.3 Module layout
 
@@ -180,18 +178,19 @@ attributes prefixed with `_`) is internal and may change without notice.
 
 ## 5. Customisation Points
 
-Subclasses override these protected methods. The sync and async signatures differ slightly.
+Subclasses override these protected methods. The sync and async variants have identical
+parameters and differ only in synchronicity.
 
 ### 5.1 `_connection_factory`
 
 Creates and returns a new connection object.
 
 - **Sync:** `def _connection_factory(self, http_rspns_code=None)`
-- **Async:** `async def _connection_factory(self)`
+- **Async:** `async def _connection_factory(self, http_rspns_code=None)`
 
-The sync variant receives an optional `http_rspns_code` (the code returned by a failed ping,
-used when replacing a dead connection during a ping check). The async variant takes no
-arguments. The default implementation returns `None` and **must** be overridden.
+Both variants receive an optional `http_rspns_code` (the code returned by a failed ping,
+used when replacing a dead connection during a ping check). The default implementation
+returns `None` and **must** be overridden.
 
 ### 5.2 `_connection_close`
 
@@ -349,8 +348,8 @@ completes even if individual connections fail to close.---
 3. On success, return the connection unchanged.
 4. On failure:
    - Close the old connection via `_connection_close`.
-   - Create a replacement via `_connection_factory` (sync passes the failing
-     `http_rspns_code`; async passes no arguments) and run `_conn_processor`.
+    - Create a replacement via `_connection_factory` (both pass the failing
+      `http_rspns_code`) and run `_conn_processor`.
    - Validate the replacement with a ping.
    - If the replacement pings OK, return it; otherwise raise `ConnectionError`
      (`'Connection ping test failure, unable to replace connection'`).
@@ -498,17 +497,17 @@ is safe to share across threads.
 
 ## 11. Configuration Reference
 
-Constructor parameters (identical names in both classes; defaults differ — see §2.2):
+Constructor parameters (identical names and defaults in both classes):
 
 | Parameter | Type | Default (Sync) | Default (Async) | Notes |
 |---|---|---|---|---|
 | `min_connections` | `int` | 3 | 3 | Created at start; not topped up after standby closes (recreated on demand). |
-| `max_connections` | `int` | 5 | 6 | Queue `maxsize`; also the cap on supplementary creation. |
-| `ping_interval` | `int` | 300 | 120 | Keepalive period in seconds. `0` (or non-`int`) disables keepalive. |
+| `max_connections` | `int` | 6 | 6 | Queue `maxsize`; also the cap on supplementary creation. |
+| `ping_interval` | `int` | 120 | 120 | Keepalive period in seconds. `0` (or non-`int`) disables keepalive. |
 | `ping_timeout` | `int` | 5 | 5 | Passed to ping waits where applicable. |
 | `close_timeout` | `int` | 5 | 5 | Bounds close operations (async wraps each close in `wait_for`). |
-| `standby_time` | `int \| None` | `None` | 600 | If set, close pooled connections when the pool is idle this long. |
-| `max_lifetime` | `int \| None` | `None` | 300 | If set, replace connections older than this (refresh at 90%). |
+| `standby_time` | `int \| None` | 600 | 600 | If set, close pooled connections when the pool is idle this long. |
+| `max_lifetime` | `int \| None` | 300 | 300 | If set, replace connections older than this (refresh at 90%). |
 | `max_waiting_time` | `int` | 500 | 500 | Max seconds to wait for a connection when exhausted. |
 | `**kwargs` | — | — | — | Exposed as `self._<name>` if not already an attribute. |
 
@@ -596,9 +595,9 @@ pytest tests/integration   # integration only (requires the test server deps)
   health checks.
 - **Standby is pool-level, not per-connection.** The standby check uses the pool-wide
   `_last_conn_used` timestamp (updated on each acquire), not each connection's own idle time.
-- **`_connection_factory` signature differs.** The sync factory accepts an optional
-  `http_rspns_code`; the async factory accepts none. Subclasses targeting both must account
-  for this.
+- **`_connection_factory` signature.** Both factories accept an optional
+  `http_rspns_code` (the code returned by a failed ping, passed when replacing a dead
+  connection during a ping check).
 - **Package metadata is incomplete.** `pyproject.toml` still has a placeholder `description`,
   `license = "TBC"`, and empty `keywords`/`classifiers`. The package is not published on PyPI.
 - **License files.** The `LICENSE` text states LGPL-3.0-or-later; the `LICENSES/` directory
