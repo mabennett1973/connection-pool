@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "mab73-connection-pool"
-version = "0.0.0"
+version = "0.0.1"
 description = "Synchronous and asynchronous connection pool library with automatic keepalive, lifecycle management, and context manager support."
 readme = "README.md"
 requires-python = ">=3.11"
@@ -47,7 +47,6 @@ dev = [
     "build",
     "pytest",
     "pytest-cov",
-    "mypy",
     "quart",
     "websockets"
 ]
