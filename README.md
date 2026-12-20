@@ -253,16 +253,6 @@ The test suite covers:
 4. **Monitor connection health**: Use the logging output to track connection replacement and keepalive activity
 5. **Test with real connections**: Unit tests use fake connections; integration tests validate real WebSocket behavior
 
-## Contributing
-
-Contributions are welcome. Please:
-
-1. Fork the repository
-2. Create a feature branch
-3. Add tests for new functionality
-4. Ensure all tests pass
-5. Submit a pull request
-
 ## License
 
 This project is licensed under the GNU Lesser General Public License v3.0 or later (LGPL-3.0-or-later).
