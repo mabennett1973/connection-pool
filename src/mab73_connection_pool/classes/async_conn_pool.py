@@ -40,6 +40,24 @@ class ConnectionPoolAsyncClass:
         self._max_waiting_time = max_waiting_time
         self._class_name = self.__class__.__name__
 
+        # Validate constructor parameters (raise early on invalid configuration)
+        if max_connections < 1:
+            raise ValueError('max_connections must be >= 1')
+        if min_connections < 0:
+            raise ValueError('min_connections must be >= 0')
+        if min_connections > max_connections:
+            raise ValueError('min_connections must be <= max_connections')
+        if ping_timeout < 0:
+            raise ValueError('ping_timeout must be >= 0')
+        if close_timeout < 0:
+            raise ValueError('close_timeout must be >= 0')
+        if max_waiting_time < 0:
+            raise ValueError('max_waiting_time must be >= 0')
+        if standby_time is not None and standby_time < 0:
+            raise ValueError('standby_time must be >= 0')
+        if max_lifetime is not None and max_lifetime < 0:
+            raise ValueError('max_lifetime must be >= 0')
+
         self._keepalive_task=None
         self._connection_pool=asyncio.Queue(maxsize=max_connections)
         self._loaned_connections={}
@@ -220,7 +238,7 @@ class ConnectionPoolAsyncClass:
             try:
                 self._logger.info(f'10808: Closing loaned connection {conn_id} from {self._connection_close.__qualname__.split(".")[0]}.')
                 self._loaned_connections.pop(conn_id, None)
-                await self._connection_close(conn_itm['conn'])
+                await asyncio.wait_for(self._connection_close(conn_itm['conn']), timeout=self._close_timeout)
             except asyncio.TimeoutError:
                 self._logger.warning("10809: Timeout closing pool connection — force skip")
             except Exception as error:
@@ -246,10 +264,7 @@ class ConnectionPoolAsyncClass:
         self._logger.info('10901: Connection pool keep alive loop active.')
         try:
             while True:
-                await asyncio.wait_for(
-                    asyncio.sleep(self._ping_interval),
-                    timeout=self._ping_interval + 2
-                )
+                await asyncio.sleep(self._ping_interval)
                 no_queued_connections = self._connection_pool.qsize()
                 self._logger.info(f'10902: Starting pool keep alive for {no_queued_connections} pooled connections')
 
@@ -316,7 +331,14 @@ class ConnectionPoolAsyncClass:
                             else:
                                 await self._connection_pool.put(conn_itm)
                     except asyncio.CancelledError:
-                        pass
+                        # Best-effort close so the connection (already removed from the
+                        # pool) is not leaked, then re-raise so the outer handler logs the
+                        # clean cancellation and the task exits promptly.
+                        try:
+                            await asyncio.shield(self._connection_close(conn=conn_itm['conn']))
+                        except (asyncio.CancelledError, Exception):
+                            pass  # best-effort; if close fails or re-cancelled, proceed
+                        raise
                     except Exception as error:
                         _ = ConnectionPoolError(
                             message='Error in connection pool post ping clean up.',
@@ -333,8 +355,8 @@ class ConnectionPoolAsyncClass:
  
         except asyncio.CancelledError:
             self._logger.info("10910: Connection pool keepalive task cancelled cleanly")
-    
-        self._logger.info("10911: Connection pool keepalive stopped.") 
+        finally:
+            self._logger.info("10911: Connection pool keepalive stopped.")
 
 
     #110xx
@@ -426,6 +448,7 @@ class ConnectionPoolAsyncClass:
                         'create_at': time.time(),
                         'used_at': time.time()
                     }
+                conn_itm = await self._ensure_alive_conn(conn_itm=conn_itm)
             else:
                 try:
                     self._logger.info(f'11303: Connection acquire, awaiting connection.')
@@ -439,6 +462,7 @@ class ConnectionPoolAsyncClass:
                             'cause_error_type': type(error).__name__,
                         }
                     ) from error
+                conn_itm = await self._ensure_alive_conn(conn_itm=conn_itm)
 
         except ConnectionPoolError:
             raise
@@ -482,6 +506,21 @@ class ConnectionPoolAsyncClass:
                     await self._connection_pool.put(conn_itm)
                 else:
                     self._logger.warning('11404: Connection item not available in loaned pool.')
+                    try:
+                        await self._connection_close(conn=conn)
+                    except Exception as error:
+                        _ = ConnectionPoolError(
+                            message='Failed to close unknown connection.',
+                            error_code=11406,
+                            error_param={
+                                'cause_error': str(error),
+                                'cause_error_type': type(error).__name__,
+                                'cause_error_param': getattr(error, 'error_param', {})
+                            },
+                            error_sensitive_param={
+                                'cause_error_sensitive_param': getattr(error, 'error_sensitive_param', {})
+                            }
+                        )
         finally:
             self._logger.info(f'11405: Connection pool, {self._connection_pool.qsize()} connections available.')
 
@@ -542,7 +581,7 @@ class ConnectionPoolAsyncClass:
                 self._logger.info("11701: Replacing aged conn.")
 
         try:
-            if not await self._perform_ping(conn_itm.get('conn')):
+            if not await asyncio.wait_for(self._perform_ping(conn_itm.get('conn')), timeout=self._ping_timeout):
                 raise ConnectionError('Connection ping failure')
         except Exception:
             expired = True
@@ -553,7 +592,7 @@ class ConnectionPoolAsyncClass:
             conn = await self._connection_factory()
 
             try:
-                if not await self._perform_ping(conn):
+                if not await asyncio.wait_for(self._perform_ping(conn), timeout=self._ping_timeout):
                     raise ConnectionError('Connection ping failure')
             except Exception as error:
                 self._logger.warning(f'11703: Replacement connection ping failed: {error}')

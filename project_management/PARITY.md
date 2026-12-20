@@ -506,6 +506,7 @@ and may warrant separate consideration.
 
 | Parity item | Debug log entry |
 |---|---|
+| PAR-003 | BUG-020 (OPEN) |
 | PAR-006 | BUG-008 (OPEN) |
 | PAR-012 | BUG-007 (OPEN) |
 | PAR-013 | BUG-009 (OPEN) |
@@ -513,6 +514,7 @@ and may warrant separate consideration.
 | PAR-016, PAR-017 | BUG-011 (OPEN) |
 | PAR-018 | BUG-012 (OPEN) |
 | PAR-019 | BUG-013 (OPEN) |
+| PAR-020 | BUG-021 (OPEN) |
 | PAR-021 | BUG-014 (OPEN) |
 | PAR-026 | BUG-015 (OPEN) |
 | PAR-027 | BUG-016 (OPEN) |

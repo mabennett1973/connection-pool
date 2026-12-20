@@ -2,7 +2,7 @@ import threading
 import time
 
 from contextlib import contextmanager, asynccontextmanager
-from queue import Queue, Empty as QueueEmpty
+from queue import Queue, Empty as QueueEmpty, Full as QueueFull
 from mab73_applogger import AppLogger
 
 from .conn_pool_error import ConnectionPoolError
@@ -39,12 +39,30 @@ class ConnectionPoolSyncClass:
         self._max_waiting_time = max_waiting_time
         self._class_name = self.__class__.__name__
 
+        # Validate constructor parameters (raise early on invalid configuration)
+        if max_connections < 1:
+            raise ValueError('max_connections must be >= 1')
+        if min_connections < 0:
+            raise ValueError('min_connections must be >= 0')
+        if min_connections > max_connections:
+            raise ValueError('min_connections must be <= max_connections')
+        if ping_timeout < 0:
+            raise ValueError('ping_timeout must be >= 0')
+        if close_timeout < 0:
+            raise ValueError('close_timeout must be >= 0')
+        if max_waiting_time < 0:
+            raise ValueError('max_waiting_time must be >= 0')
+        if standby_time is not None and standby_time < 0:
+            raise ValueError('standby_time must be >= 0')
+        if max_lifetime is not None and max_lifetime < 0:
+            raise ValueError('max_lifetime must be >= 0')
+
         self._loaned_connections={}
         self._last_conn_used = time.time()
         self._closed_pool = True
 
         self._connection_pool=Queue(maxsize=max_connections)
-        self._keepalive_thread: threading.Thread = None
+        self._keepalive_thread: threading.Thread | None = None
         self._keepalive_stop_event = threading.Event()
         self._thread_lock = threading.Lock()
 
@@ -163,7 +181,10 @@ class ConnectionPoolSyncClass:
             try:
                 self._keepalive_stop_event.set()
                 self._keepalive_thread.join(timeout=self._close_timeout)
-                self._logger.info("20802: Connection pool keepalive thread stopped.")
+                if self._keepalive_thread.is_alive():
+                    self._logger.warning("20811: Timeout waiting for connection pool keepalive thread to stop.")
+                else:
+                    self._logger.info("20802: Connection pool keepalive thread stopped.")
             except Exception as error:
                 _ = ConnectionPoolError(
                     message='Failed to cancel keep alive thread for connection pool.',
@@ -199,7 +220,9 @@ class ConnectionPoolSyncClass:
                 conn_itm = self._connection_pool.get()
                 conn = conn_itm['conn']
                 try:
-                    self._connection_close(conn)
+                    self._perform_close_with_timeout(conn)
+                except TimeoutError:
+                    self._logger.warning("20809: Timeout closing pool connection — force skip")
                 except Exception as error:
                     _ = ConnectionPoolError(
                         message='Failed to close connection from pool.',
@@ -218,7 +241,9 @@ class ConnectionPoolSyncClass:
             try:
                 self._logger.warning(f'20806: Closing loaned connection {conn_id} from {self._connection_close.__qualname__.split(".")[0]}.')
                 self._loaned_connections.pop(conn_id, None)
-                self._connection_close(conn_itm['conn'])
+                self._perform_close_with_timeout(conn_itm['conn'])
+            except TimeoutError:
+                self._logger.warning("20810: Timeout closing pool connection — force skip")
             except Exception as error:
                 _ = ConnectionPoolError(
                     message='Failed to close connection from loaned connections.',
@@ -239,18 +264,17 @@ class ConnectionPoolSyncClass:
     #209xx
     def _keepalive(self):
         #Sends periodic pings to prevent idle timeouts
-        loop_logger = AppLogger(f"{__name__}_keepalive")
-        loop_logger.info('20901: Connection pool keep alive loop active.')
+        self._logger.info('20901: Connection pool keep alive loop active.')
         
         try:
             while not self._keepalive_stop_event.wait(self._ping_interval): 
                 with self._thread_lock:
                     no_queued_connections = self._connection_pool.qsize()
-                loop_logger.info(f'20902: Starting pool keep alive for {no_queued_connections} pooled connections')
+                self._logger.info(f'20902: Starting pool keep alive for {no_queued_connections} pooled connections')
 
                 for _ in range(no_queued_connections):
                     if self._keepalive_stop_event.is_set():
-                        loop_logger.info("20903: Keepalive task cancellation requested mid-loop for pooled")
+                        self._logger.info("20903: Keepalive task cancellation requested mid-loop for pooled")
                         return
                     
                     try:
@@ -261,12 +285,12 @@ class ConnectionPoolSyncClass:
 
                         if standby_time:
                             if last_conn_used < time.time() - standby_time:
-                                loop_logger.info("20904: Keepalive task closing conn for standby mode.")
+                                self._logger.info("20904: Keepalive task closing conn for standby mode.")
                                 self._connection_close(conn=conn_itm.get('conn', None))
                                 continue
 
                         if not conn_itm.get('conn', None):
-                            loop_logger.warning("20905: Keepalive task replacing null conn.")
+                            self._logger.warning("20905: Keepalive task replacing null conn.")
                             conn_itm = {
                                 'conn': self._connection_factory(),
                                 'create_at': time.time(),
@@ -275,7 +299,8 @@ class ConnectionPoolSyncClass:
 
                         if self._max_lifetime:
                             if conn_itm.get('create_at', time.time()) < time.time() - self._max_lifetime:
-                                loop_logger.info("20906: Keepalive task replacing aged conn.")
+                                self._logger.info("20906: Keepalive task replacing aged conn.")
+                                self._connection_close(conn=conn_itm.get('conn', None))
                                 conn = self._connection_factory()
                                 conn_itm = {
                                     'conn': conn,
@@ -308,11 +333,18 @@ class ConnectionPoolSyncClass:
                             conn_itm['used_at'] = time.time()
                         if conn_itm['conn']:
                             if self._connection_pool.full() or self._min_connections < 1:
-                                loop_logger.warning('20908: Connection pool is full, conn dropped')
+                                self._logger.warning('20908: Connection pool is full, conn dropped')
                                 self._connection_close(conn=conn_itm['conn'])
                             else:
+                                pool_full = False
                                 with self._thread_lock:
-                                    self._connection_pool.put(conn_itm)
+                                    try:
+                                        self._connection_pool.put_nowait(conn_itm)
+                                    except QueueFull:
+                                        pool_full = True
+                                if pool_full:
+                                    self._logger.warning('20908: Connection pool is full, conn dropped')
+                                    self._connection_close(conn=conn_itm['conn'])
                     except Exception as error:
                         _ = ConnectionPoolError(
                             message='Error in connection pool post ping clean up.',
@@ -329,20 +361,70 @@ class ConnectionPoolSyncClass:
 
 
         finally:
-            loop_logger.info("20910: Connection pool keepalive stopped.") 
+            self._logger.info("20910: Connection pool keepalive stopped.")
 
     
     #210xx
     def _perform_ping(self, conn):
         #Customise this method for bespoke ping
         return conn.ping()
+    
+
+    #219xx
+    def _perform_ping_with_timeout(self, conn):
+        #Run a ping bounded by self._ping_timeout using a helper thread.
+        #The blocking model has no asyncio.wait_for equivalent, so the ping is
+        #executed in a daemon thread that is joined with a timeout. A hung ping
+        #cannot be killed, so the helper thread lingers if it times out (accepted
+        #limitation of the blocking model); the caller is unblocked and the
+        #timeout is surfaced as a TimeoutError so the ping is treated as failed.
+        result = {}
+
+        def _run():
+            try:
+                result['value'] = self._perform_ping(conn)
+            except Exception as error:
+                result['error'] = error
+
+        thread = threading.Thread(target=_run, daemon=True)
+        thread.start()
+        thread.join(timeout=self._ping_timeout)
+        if thread.is_alive():
+            raise TimeoutError(f'Ping to connection timed out after {self._ping_timeout} seconds')
+        if 'error' in result:
+            raise result['error']
+        return result.get('value')
 
     
+    #220xx
+    def _perform_close_with_timeout(self, conn):
+        #Run a connection close bounded by self._close_timeout using a helper thread.
+        #The blocking model has no asyncio.wait_for equivalent, so the close is
+        #executed in a daemon thread that is joined with a timeout. A hung close
+        #cannot be killed, so the helper thread lingers if it times out (accepted
+        #limitation of the blocking model); the caller is unblocked and the
+        #timeout is surfaced as a TimeoutError so the close is treated as failed.
+        result = {}
+
+        def _run():
+            try:
+                self._connection_close(conn=conn)
+            except Exception as error:
+                result['error'] = error
+
+        thread = threading.Thread(target=_run, daemon=True)
+        thread.start()
+        thread.join(timeout=self._close_timeout)
+        if thread.is_alive():
+            raise TimeoutError(f'Closing connection timed out after {self._close_timeout} seconds')
+        if 'error' in result:
+            raise result['error']
+
     #211xx
     def _ping_check(self, conn):
         http_rspns_code = None
         try:
-            ping_response = self._perform_ping(conn)
+            ping_response = self._perform_ping_with_timeout(conn)
             if ping_response:
                 if isinstance(ping_response, dict):
                     http_rspns_code = ping_response.get('http_rspns_code')
@@ -355,7 +437,7 @@ class ConnectionPoolSyncClass:
         except Exception as error:
             self._logger.warning(f'21102: Ping test to connection failed: {error}')
             try:
-                self._connection_close(conn=conn)
+                self._perform_close_with_timeout(conn=conn)
                 self._logger.warning('21103: Failed connection pool connection has been closed.')
             except Exception as error:
                 _ = ConnectionPoolError(
@@ -375,7 +457,7 @@ class ConnectionPoolSyncClass:
                 try:
                     conn = self._connection_factory(http_rspns_code=http_rspns_code)
                     try:
-                        ping_ok = self._perform_ping(conn)
+                        ping_ok = self._perform_ping_with_timeout(conn)
                     except Exception:
                         ping_ok = False
                     if not ping_ok:
@@ -422,6 +504,7 @@ class ConnectionPoolSyncClass:
                         'create_at': time.time(),
                         'used_at': time.time()
                     }
+                    conn_itm = self._ensure_alive_conn(conn_itm=conn_itm)
                 else:
                     self._logger.info(f'21303: Connection acquire, awaiting connection.')
                     try:
@@ -435,6 +518,7 @@ class ConnectionPoolSyncClass:
                                 'cause_error_type': type(error).__name__,
                             }
                         ) from error
+                    conn_itm = self._ensure_alive_conn(conn_itm=conn_itm)
                            
         except ConnectionPoolError:
             raise
@@ -481,6 +565,21 @@ class ConnectionPoolSyncClass:
                     self._connection_pool.put(conn_itm)
                 else:
                     self._logger.warning('21404: Connection item not available in loaned pool.')
+                    try:
+                        self._connection_close(conn)
+                    except Exception as error:
+                        _ = ConnectionPoolError(
+                            message='Failed to close unknown connection.',
+                            error_code=21406,
+                            error_param={
+                                'cause_error': str(error),
+                                'cause_error_type': type(error).__name__,
+                                'cause_error_param': getattr(error, 'error_param', {})
+                            },
+                            error_sensitive_param={
+                                'cause_error_sensitive_param': getattr(error, 'error_sensitive_param', {})
+                            }
+                        )
         finally:
             self._logger.info(f'21405: Connection pool, {self._connection_pool.qsize()} connections available.')
 
@@ -526,6 +625,11 @@ class ConnectionPoolSyncClass:
 
 
     #216xx
+    def check_pool_open(self):
+        return False if self._closed_pool else True
+
+
+    #217xx
     def _ensure_alive_conn(self, conn_itm):
         """Check age and ping, replace if needed."""
         expired = False
@@ -536,7 +640,7 @@ class ConnectionPoolSyncClass:
                 self._logger.info("21601: Replacing aged conn.")
 
         try:
-            if not self._perform_ping(conn_itm.get('conn')):
+            if not self._perform_ping_with_timeout(conn_itm.get('conn')):
                 raise ConnectionError('Connection ping failure')
         except Exception:
             expired = True
@@ -547,7 +651,7 @@ class ConnectionPoolSyncClass:
             conn = self._connection_factory()
 
             try:
-                if not self._perform_ping(conn):
+                if not self._perform_ping_with_timeout(conn):
                     raise ConnectionError('Connection ping failure')
             except Exception as error:
                 self._logger.warning(f'21603: Replacement connection ping failed: {error}')
@@ -564,7 +668,7 @@ class ConnectionPoolSyncClass:
         return conn_itm
 
 
-    #217xx
+    #218xx
     def _preclose_actions(self):
         #Customise this method
         return

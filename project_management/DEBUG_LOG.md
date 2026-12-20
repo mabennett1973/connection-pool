@@ -6,14 +6,14 @@ Source of truth for debugging progress across sessions.
 - **Project:** mab73-connection-pool (`connection-pool`)
 - **Current phase:** Class level (parity review complete; fixes pending authorisation)
 - **Scope requested by user:** Class-level debugging. Bug fixes **NOT** authorised yet.
-- **Last updated:** 2026-12-19
+- **Last updated:** 2026-12-20
 
 ## Phase status
 
 | Phase | Status |
 |---|---|
 | Function level | **COMPLETE** — BUG-001…006, DOC-001/002, TEST-001 all resolved and verified. |
-| Class level | **IDENTIFICATION COMPLETE** — BUG-007…019 identified (all OPEN). Parity review done (`PARITY.md`); cosmetic fixes + doc/test alignment applied per Mark's review. Bug fixes pending authorisation. |
+| Class level | **IDENTIFICATION COMPLETE** — BUG-007…021 identified. BUG-007…021 RESOLVED (verified). Parity review done (`PARITY.md`); cosmetic fixes + doc/test alignment applied per Mark's review. |
 | Module level | Not started |
 | Project level | Not started |
 
@@ -241,7 +241,11 @@ Source of truth for debugging progress across sessions.
 
 ### BUG-007 — Sync `_keepalive`: aged connection replacement does not close old connection (resource leak)
 
-- **Status:** OPEN
+- **Status:** RESOLVED (verified)
+- **Fix applied:** `sync_conn_pool.py:279` — added `self._connection_close(conn=conn_itm.get('conn', None))` before `conn = self._connection_factory()` in the sync `_keepalive` aged-connection branch, mirroring the async implementation (`async_conn_pool.py:281`).
+- **Verification:**
+  - New regression test `tests/unit/test_sync_pool.py::test_keepalive_replaces_aged_connection_closes_old` PASSES with the fix and FAILS without it (old conn `closed=False`, i.e. leaked) — confirmed by temporarily reverting the fix line.
+  - Full unit suite (`.venv/bin/python -m pytest tests/unit -q`) → **54 passed**.
 - **Level:** Class
 - **Parity ref:** PAR-012
 - **File / line:** `src/mab73_connection_pool/classes/sync_conn_pool.py:276-284`
@@ -294,10 +298,27 @@ Source of truth for debugging progress across sessions.
   is `None` by definition. The `_ensure_alive_conn` method (line 545-546) correctly closes
   the old connection before replacement. Only the `_keepalive` aged-connection branch is
   defective.
+- **Mark's Comment:** Implement the proposed fix.
 
 ### BUG-008 — Sync class missing `check_pool_open` method (API parity gap)
 
-- **Status:** OPEN
+- **Status:** RESOLVED (verified)
+- **Fix applied:** `sync_conn_pool.py:529-531` — added synchronous `check_pool_open()` to
+  `ConnectionPoolSyncClass`, mirroring the async implementation (`async_conn_pool.py:530-531`):
+  ```python
+  #216xx
+  def check_pool_open(self):
+      return False if self._closed_pool else True
+  ```
+  Placed between `get_standalone_connection` (#215xx) and `_ensure_alive_conn`, matching the
+  async class layout. The two subsequent section comments were renumbered to keep the
+  numbering invariant unique (`_ensure_alive_conn` → #217xx, `_preclose_actions` → #218xx).
+- **Verification:**
+  - New regression test `tests/unit/test_sync_pool.py::test_check_pool_open` PASSES
+    (asserts `False` before start, `True` after start, `False` after stop — mirrors the async
+    `test_check_pool_open`).
+  - Full unit suite (`.venv/bin/python -m pytest tests/unit -q`) → **55 passed** (was 54).
+  - `hasattr(ConnectionPoolSyncClass, 'check_pool_open')` → `True`.
 - **Level:** Class
 - **Parity ref:** PAR-006
 - **File / line:** `src/mab73_connection_pool/classes/sync_conn_pool.py` (method absent)
@@ -323,10 +344,23 @@ Source of truth for debugging progress across sessions.
   def check_pool_open(self):
       return False if self._closed_pool else True
   ```
+- **Mark's Comment:** Implement the proposed fix.
 
 ### BUG-009 — Async `_close_pool`: loaned connection close missing timeout (dead `TimeoutError` handler)
 
-- **Status:** OPEN
+- **Status:** RESOLVED (verified)
+- **Fix applied:** `async_conn_pool.py:223` — wrapped the loaned-connection close in
+  `asyncio.wait_for(..., timeout=self._close_timeout)`:
+  `await self._connection_close(conn_itm['conn'])` →
+  `await asyncio.wait_for(self._connection_close(conn_itm['conn']), timeout=self._close_timeout)`.
+  The previously-dead `except asyncio.TimeoutError` handler (line 224, warning 10809) is now
+  reachable, matching the pool-queue close at line 202.
+- **Verification:**
+  - New regression test `tests/unit/test_async_pool.py::test_close_pool_loan_close_timeout_is_bounded`
+    PASSES with the fix and FAILS without it (with the fix reverted, `stop()` blocks for the full
+    5 s hang → `elapsed ≈ 5.0 s > 2.0`; with the fix, `stop()` returns in ~0.2 s and the hung
+    connection is force-skipped, `closed=False`).
+  - Full unit suite (`.venv/bin/python -m pytest tests/unit -q`) → **56 passed** (was 55).
 - **Level:** Class
 - **Parity ref:** PAR-013
 - **File / line:** `src/mab73_connection_pool/classes/async_conn_pool.py:223`
@@ -367,15 +401,39 @@ Source of truth for debugging progress across sessions.
 - **Class-level concern:** Inconsistent resource-management strategy within the same
   method. The class invariant that "shutdown completes within a bounded time" is violated
   for loaned connections.
-- **Proposed fix (NOT applied — awaiting authorisation):** Wrap the loaned-connection close
+- **Proposed fix (APPLIED):** Wrap the loaned-connection close
   in `asyncio.wait_for`:
   ```python
   await asyncio.wait_for(self._connection_close(conn_itm['conn']), timeout=self._close_timeout)
   ```
+- **Mark's Comment:** Implement the proposed fix.
 
 ### BUG-010 — Ping calls missing `ping_timeout` in sync `_ping_check` and in `_ensure_alive_conn` (both classes)
 
-- **Status:** OPEN
+- **Status:** RESOLVED (verified)
+- **Fix applied:**
+  - **Async `_ensure_alive_conn` (PAR-036):** wrapped both ping calls in
+    `asyncio.wait_for(..., timeout=self._ping_timeout)`:
+    - `async_conn_pool.py:545` — initial ping
+    - `async_conn_pool.py:556` — replacement ping
+  - **Sync class (PAR-014, PAR-015, PAR-036):** added a thread-based timeout helper
+    `_perform_ping_with_timeout` (`sync_conn_pool.py:342-365`, section `#211xx`) that runs
+    `self._perform_ping(conn)` in a daemon thread joined with `timeout=self._ping_timeout`,
+    raising `TimeoutError` if the ping does not complete in time (treated as a ping failure).
+    A hung ping cannot be killed, so the helper thread lingers (accepted limitation of the
+    blocking model); the caller is unblocked. All four sync ping sites now use it:
+    - `sync_conn_pool.py:372` — `_ping_check` initial ping
+    - `sync_conn_pool.py:405` — `_ping_check` replacement ping
+    - `sync_conn_pool.py:571` — `_ensure_alive_conn` initial ping
+    - `sync_conn_pool.py:582` — `_ensure_alive_conn` replacement ping
+    - Subsequent section markers renumbered `#211xx`→`#219xx` to keep the invariant unique.
+- **Verification:**
+  - New regression tests (all PASS with the fix; all FAIL without it — confirmed by
+    temporarily reverting the fix, where each hung ping blocked for the full ~2 s hang):
+    - `tests/unit/test_sync_pool.py::test_ping_check_hung_ping_is_bounded_by_timeout`
+    - `tests/unit/test_sync_pool.py::test_ensure_alive_hung_ping_is_bounded_by_timeout`
+    - `tests/unit/test_async_pool.py::test_async_ensure_alive_hung_ping_is_bounded_by_timeout`
+  - Full unit suite (`.venv/bin/python -m pytest tests/unit -q`) → **59 passed** (was 56).
 - **Level:** Class
 - **Parity ref:** PAR-014, PAR-015, PAR-036
 - **File / line:**
@@ -439,18 +497,36 @@ Source of truth for debugging progress across sessions.
     on the acquire path in both classes, contradicting §11.
 - **Class-level concern:** Violates the class invariant that all I/O operations on
   connections are bounded by a configurable timeout.
-- **Proposed fix (NOT applied — awaiting authorisation):**
-  - **Async `_ensure_alive_conn` (PAR-036, lines 545, 556):** Wrap both ping calls in
-    `asyncio.wait_for(..., timeout=self._ping_timeout)`. Straightforward change.
-  - **Sync class (PAR-014, PAR-015, PAR-036):** No direct equivalent of `asyncio.wait_for`.
-    Options: (1) thread-based timeout (run ping in helper thread, `join(timeout=...)`), or
-    (2) document the limitation in §11. Design decision required.
-  - **Recommendation:** Apply the async `_ensure_alive_conn` fix immediately (low-risk).
-    For the sync class, defer to a design decision.
+- **Proposed fix (APPLIED — see "Fix applied" above):**
+- **Mark's Comment:** Implement the proposed fix for async and Option 1 (thread based timeout) for Sync.
 
 ### BUG-011 — Sync `_close_pool` and `_ping_check` connection close operations have no timeout
 
-- **Status:** OPEN
+- **Status:** RESOLVED (verified)
+- **Fix applied (per Mark's Comment — Option 1, thread-based timeout):** Added a
+  thread-based timeout helper `_perform_close_with_timeout`
+  (`sync_conn_pool.py:373-394`, section `#212xx`) that runs `self._connection_close(conn)`
+  in a daemon thread joined with `timeout=self._close_timeout`, raising `TimeoutError` if the
+  close does not complete in time. A hung close cannot be killed, so the helper thread lingers
+  if it times out (accepted limitation of the blocking model, mirroring BUG-010's
+  `_perform_ping_with_timeout`); the caller is unblocked. All three sync `_connection_close`
+  sites now use it:
+  - `sync_conn_pool.py:202` — `_close_pool` pool-queue drain
+  - `sync_conn_pool.py:223` — `_close_pool` loaned connections
+  - `sync_conn_pool.py:413` — `_ping_check` failed-connection close
+  The two `_close_pool` sites also gained a dedicated `except TimeoutError` handler that logs a
+  "force skip" warning (`20809` / `20810`), mirroring the async `except asyncio.TimeoutError`
+  handlers (`10806` / `10809`). The `_ping_check` failed-connection close has no dedicated
+  timeout handler, matching the async version (caught by the general `except Exception`).
+  Subsequent section markers renumbered `#212xx`→`#220xx` to keep the numbering invariant unique.
+- **Verification:**
+  - New regression tests (all PASS with the fix; all FAIL without it — confirmed by
+    temporarily making the close unbounded, where each hung close blocked for the full ~5 s
+    hang → `elapsed ≈ 5.0 s > 2.0`):
+    - `tests/unit/test_sync_pool.py::test_close_pool_pooled_close_timeout_is_bounded`
+    - `tests/unit/test_sync_pool.py::test_close_pool_loan_close_timeout_is_bounded`
+    - `tests/unit/test_sync_pool.py::test_ping_check_close_timeout_is_bounded`
+  - Full unit suite (`.venv/bin/python -m pytest tests/unit -q`) → **62 passed** (was 59).
 - **Level:** Class
 - **Parity ref:** PAR-016, PAR-017
 - **File / line:**
@@ -491,7 +567,7 @@ Source of truth for debugging progress across sessions.
   - **`_ping_check` (PAR-017):** A hung close blocks the keepalive thread permanently.
   - **Configuration contract:** `close_timeout` is documented as bounding close operations
     but is silently ineffective for sync `_connection_close` calls.
-- **Proposed fix (NOT applied — awaiting authorisation):**
+- **Proposed fix (Option 1 APPLIED — see "Fix applied" above):**
   1. **Thread-based timeout:** Run `_connection_close` in a helper thread,
      `join(timeout=self._close_timeout)`. Complex; hung thread cannot be killed.
   2. **Document as a known limitation (recommended):** Add a note to §11 and §2.2 stating
@@ -500,10 +576,22 @@ Source of truth for debugging progress across sessions.
   3. **`signal.alarm` (Unix-only):** Not portable, not thread-safe. Not recommended.
   - **Note:** BUG-009 (async loaned close) is the async equivalent that CAN be fixed with
     `asyncio.wait_for`. Fix independently.
+- **Mark's Comment:** Proceed with Option1 with a Thread-based timeout.
 
 ### BUG-012 — Async `_keepalive` sleep uses a redundant `wait_for` (dead timeout)
 
-- **Status:** OPEN
+- **Status:** RESOLVED (verified)
+- **Fix applied:** `async_conn_pool.py:249` — replaced the redundant
+  `await asyncio.wait_for(asyncio.sleep(self._ping_interval), timeout=self._ping_interval + 2)`
+  (lines 249-252) with a plain `await asyncio.sleep(self._ping_interval)`, per Mark's Comment.
+  The task-cancellation mechanism in `_close_pool` already provides the interruptible-sleep
+  equivalent, so the dead `wait_for` wrapper was removed.
+- **Verification:** Full unit suite (`.venv/bin/python -m pytest tests/unit -q`) → **62 passed**.
+  The change is maintainability-only (no functional change); the existing keepalive tests
+  (`test_keepalive_pings_idle_connections`, `test_keepalive_standby_closes_idle_connections`,
+  and the ping_interval start/stop tests) confirm the keepalive loop still sleeps and pings
+  correctly. No source-inspection regression test added (would test implementation detail, not
+  behaviour).
 - **Level:** Class
 - **Parity ref:** PAR-018
 - **File / line:** `src/mab73_connection_pool/classes/async_conn_pool.py:249-252`
@@ -530,13 +618,25 @@ Source of truth for debugging progress across sessions.
   timeout safeguard.
 - **Impact:** None functionally. Maintenance/observability only — a reader may assume the
   sleep is bounded by a separate mechanism.
-- **Proposed fix (NOT applied — awaiting authorisation):** Replace the `wait_for` wrapper
+- **Proposed fix (APPLIED — see "Fix applied" above):** Replace the `wait_for` wrapper
   with a plain `await asyncio.sleep(self._ping_interval)`. The task cancellation mechanism
   (used in `_close_pool`) already provides the interruptible-sleep equivalent.
+- **Mark's Comment:** Proceed with the proposed fix.
 
 ### BUG-013 — Mid-loop keepalive cancellation: async skips final "stopped" log
 
-- **Status:** OPEN
+- **Status:** RESOLVED (verified)
+- **Fix applied:** `async_conn_pool.py:333-334` — moved the
+  `self._logger.info("10911: Connection pool keepalive stopped.")` line into a
+  `finally` block on the `_keepalive` `try/except`, mirroring the sync version
+  (`sync_conn_pool.py:336-337`). The log now runs on every exit path, including
+  the mid-loop `return` at line 256.
+- **Verification:**
+  - New regression test `tests/unit/test_async_pool.py::test_async_keepalive_midloop_cancellation_logs_stopped`
+    PASSES with the fix and FAILS without it (confirmed by temporarily reverting
+    the fix, where the mid-loop `return` skipped the `10911` log → assertion
+    `any('10911' in m ...)` failed).
+  - Full unit suite (`.venv/bin/python -m pytest tests/unit -q`) → **63 passed** (was 62).
 - **Level:** Class
 - **Parity ref:** PAR-019
 - **File / line:** `src/mab73_connection_pool/classes/async_conn_pool.py:259` (the `return`)
@@ -574,14 +674,27 @@ Source of truth for debugging progress across sessions.
   line 337. The sync version uses `try/finally`, guaranteeing the log on all exit paths.
 - **Impact:** Incomplete shutdown logging. An operator reviewing logs cannot confirm the
   keepalive stopped when mid-loop cancellation occurs.
-- **Proposed fix (NOT applied — awaiting authorisation):** Move the
+- **Proposed fix (APPLIED — see "Fix applied" above):** Move the
   `self._logger.info("10911: Connection pool keepalive stopped.")` into a `finally` block
   (or restructure to use `try/finally` like the sync version), ensuring it logs on all exit
   paths including mid-loop `return`.
+- **Mark's Comment:** Proceed with the proposed fix.
 
 ### BUG-014 — `_keepalive_thread` type annotation is inaccurate
 
-- **Status:** OPEN
+- **Status:** RESOLVED (verified)
+- **Fix applied:** `sync_conn_pool.py:47` — `self._keepalive_thread: threading.Thread = None`
+  → `self._keepalive_thread: threading.Thread | None = None`. Uses the PEP 604 union syntax
+  (valid on the project's minimum Python 3.11), accurately reflecting that the value is `None`
+  until `start()` assigns a `threading.Thread`.
+- **Verification:**
+  - Import + instantiation check: `ConnectionPoolSyncClass()` constructs cleanly and
+    `_keepalive_thread is None` (the `| None` annotation evaluates fine at runtime).
+  - Full unit suite (`.venv/bin/python -m pytest tests/unit -q`) → **63 passed**.
+  - No regression test added: this is annotation-hygiene only (no runtime behaviour change),
+    and instance-attribute annotations set in `__init__` are not stored in the class
+    `__annotations__`, so a test would require source inspection (implementation detail, not
+    behaviour). Consistent with the BUG-012 precedent.
 - **Level:** Class
 - **Parity ref:** PAR-021
 - **File / line:** `src/mab73_connection_pool/classes/sync_conn_pool.py:47`
@@ -602,16 +715,34 @@ Source of truth for debugging progress across sessions.
   initialisation, not the actual initial value.
 - **Impact:** None at runtime. Type-checking tools will report a false error. IDE
   autocomplete may be confused.
-- **Proposed fix (NOT applied — awaiting authorisation):** Change the annotation to
+- **Proposed fix (APPLIED — see "Fix applied" above):** Change the annotation to
   `threading.Thread | None = None` (or `Optional[threading.Thread] = None` for older
   syntax). Alternatively, remove the annotation to match the async class.
+- **Mark's Comment:** Proceed with the proposed fix.
 
 ### BUG-015 — Sync `_keepalive` can block while holding the thread lock (pool-full race)
 
-- **Status:** OPEN
+- **Status:** RESOLVED (verified)
+- **Fix applied (per Mark's Comment — Option 3, put_nowait):**
+  - `sync_conn_pool.py:5` — import extended to `from queue import Queue, Empty as QueueEmpty, Full as QueueFull`.
+  - `sync_conn_pool.py:318-327` — the post-ping return-to-pool path now uses the non-blocking
+    `self._connection_pool.put_nowait(conn_itm)` inside `self._thread_lock`, wrapped in
+    `try/except QueueFull`. On `queue.Full` (the race outcome: the queue filled between the
+    `full()` check and the put) the connection is closed **outside** the lock via
+    `self._connection_close(conn=conn_itm['conn'])` with the existing `20908` warning, mirroring
+    the async suspend-then-drop behaviour. Because `put_nowait` never blocks, the keepalive
+    thread can no longer stall while holding the thread lock.
+- **Verification:**
+  - New regression test `tests/unit/test_sync_pool.py::test_keepalive_pool_full_closes_connection_instead_of_blocking`
+    PASSES with the fix and FAILS without it (confirmed by temporarily reverting the fix, where
+    the blocking `put` succeeds on the emptied queue so the connection is never closed →
+    `conn.closed is False`). The test patches the pool queue's `put_nowait` to raise
+    `queue.Full` (simulating the race outcome) and asserts the keepalive closes the connection
+    rather than blocking.
+  - Full unit suite (`.venv/bin/python -m pytest tests/unit -q`) → **64 passed** (was 63).
 - **Level:** Class
 - **Parity ref:** PAR-026
-- **File / line:** `src/mab73_connection_pool/classes/sync_conn_pool.py:310-315`
+- **File / line:** `src/mab73_connection_pool/classes/sync_conn_pool.py:318-327` (was 310-315)
 - **Severity:** Medium (low-likelihood edge case; can stall `_close_pool` and loaned-dict updates)
 - **Symptom:** The pool-full check is done **outside** the lock (line 310), then `put` is
   done **under** `self._thread_lock` (lines 314-315). If the queue fills between the check
@@ -650,16 +781,23 @@ Source of truth for debugging progress across sessions.
 - **Impact:** Low-likelihood edge case (requires the queue to fill in the small window
   between check and put). If triggered, `_close_pool`'s drain loop and all loaned-connection
   operations are blocked until the keepalive thread's `put` completes.
-- **Proposed fix (NOT applied — awaiting authorisation):** Options:
+- **Proposed fix (APPLIED — Option 3, see "Fix applied" above):** Options:
   1. Use `self._connection_pool.put(conn_itm, timeout=...)` with a reasonable timeout
      inside the lock, and handle `queue.Full` by closing the connection.
   2. Move the `full()` check inside the lock (narrower race window but not eliminated).
   3. Use `put_nowait()` inside the lock and catch `queue.Full`, closing the connection
      on failure (mirrors the async suspend-then-timeout behaviour more closely).
+- **Mark's Comment:** Proceed with the proposed fix Option 3, put_nowait.
 
 ### BUG-016 — Sync `_close_pool` reports keepalive "stopped" even when the join times out
 
-- **Status:** OPEN
+- **Status:** RESOLVED (verified)
+- **Fix applied:** `sync_conn_pool.py:166-169` — after `self._keepalive_thread.join(timeout=self._close_timeout)`, added an `is_alive()` check: if the thread is still alive, log a warning `20811: Timeout waiting for connection pool keepalive thread to stop.`; otherwise log the success message `20802: Connection pool keepalive thread stopped.`. Mirrors the async pattern (`async_conn_pool.py:161-162`, warning `10802`). A distinct code `20811` was used for the timeout warning (20802 is retained for the success message; 20804/20810 were already in use) to keep the error-code invariant unique.
+- **Verification:**
+  - New regression tests (both PASS with the fix; the timeout test FAILS without it — confirmed by temporarily reverting the fix, where `20811` was not logged):
+    - `tests/unit/test_sync_pool.py::test_close_pool_keepalive_join_timeout_logs_warning`
+    - `tests/unit/test_sync_pool.py::test_close_pool_keepalive_join_success_logs_stopped`
+  - Full unit suite (`.venv/bin/python -m pytest tests/unit -q`) → **66 passed** (was 64).
 - **Level:** Class
 - **Parity ref:** PAR-027
 - **File / line:** `src/mab73_connection_pool/classes/sync_conn_pool.py:164-166`
@@ -694,19 +832,36 @@ Source of truth for debugging progress across sessions.
   when the thread is actually still running (hung). Complicates diagnosis of BUG-010/BUG-011
   scenarios.
 - **Dependency:** Resolve after BUG-010 (the underlying hang that makes this misleading).
-- **Proposed fix (NOT applied — awaiting authorisation):** After the `join`, check
-  `self._keepalive_thread.is_alive()`. If still alive, log a warning (e.g.
-  `20802: Timeout waiting for connection pool keepalive thread to stop.`) instead of the
+- **Proposed fix (APPLIED — see "Fix applied" above):** After the `join`, check
+  `self._keepalive_thread.is_alive()`. If still alive, log a warning instead of the
   success message. Mirror the async pattern.
+- **Mark's Comment:** Proceed with proposed fix.
 
 ### BUG-017 — `man_relinquish_conn`: unknown connection is neither returned nor closed (leak)
 
-- **Status:** OPEN
+- **Status:** RESOLVED (verified)
+- **Fix applied (per Mark's Comment — close in a try/except so errors do not propagate):**
+  In the `else` branch (unknown connection) of `man_relinquish_conn`, the connection is now
+  closed before returning, wrapped in a `try/except Exception` that records a
+  `ConnectionPoolError` (no re-raise), matching the codebase's close-error convention:
+  - `sync_conn_pool.py:549-563` — `self._connection_close(conn)` wrapped in try/except;
+    close failure logged via `ConnectionPoolError` (error_code `21406`).
+  - `async_conn_pool.py:482-496` — `await self._connection_close(conn=conn)` wrapped in
+    try/except; close failure logged via `ConnectionPoolError` (error_code `11406`).
+- **Verification:**
+  - New regression tests (leak tests FAIL without the fix — confirmed by temporarily
+    reverting each fix, where the unknown connection was left `closed=False`; both PASS
+    with the fix):
+    - `tests/unit/test_sync_pool.py::test_relinquish_unknown_connection_is_closed`
+    - `tests/unit/test_sync_pool.py::test_relinquish_unknown_connection_close_error_does_not_propagate`
+    - `tests/unit/test_async_pool.py::test_relinquish_unknown_connection_is_closed`
+    - `tests/unit/test_async_pool.py::test_relinquish_unknown_connection_close_error_does_not_propagate`
+  - Full unit suite (`.venv/bin/python -m pytest tests/unit -q`) → **70 passed**.
 - **Level:** Class
 - **Parity ref:** PAR-035
 - **File / line:**
-  - `src/mab73_connection_pool/classes/sync_conn_pool.py:480-483`
-  - `src/mab73_connection_pool/classes/async_conn_pool.py:481-484`
+  - `src/mab73_connection_pool/classes/sync_conn_pool.py:547-563`
+  - `src/mab73_connection_pool/classes/async_conn_pool.py:480-496`
 - **Severity:** Medium (misuse-dependent; leaks an open connection)
 - **Symptom:** If a connection not present in `_loaned_connections` is relinquished (e.g. a
   double relinquish, or a standalone connection passed by mistake) **and** the pool is not
@@ -733,7 +888,7 @@ Source of truth for debugging progress across sessions.
   standalone connection) will cause a silent leak.
 - **Class-level concern:** Violates the class resource-management invariant that every
   connection is either in the pool, loaned, or closed.
-- **Proposed fix (NOT applied — awaiting authorisation):** In the `else` branch (unknown
+- **Proposed fix (APPLIED — see "Fix applied" above):** In the `else` branch (unknown
   connection), close the connection before returning:
   ```python
   else:
@@ -742,10 +897,34 @@ Source of truth for debugging progress across sessions.
       # await self._connection_close(conn)  # async
   ```
   Apply to both classes.
+- **Mark's Comment:** Proceed with the proposed fix, but the attempt at closing the connection also needs to be in a try except block to ensure errors do not propagate.
 
 ### BUG-018 — No constructor parameter validation
 
-- **Status:** OPEN
+- **Status:** RESOLVED (verified)
+- **Fix applied (per Mark's Comment — proposed fix + non-negative validation for standby_time and max_lifetime):**
+  Added a validation block at the top of `__init__` (after parameter storage, before the
+  `Queue`/`asyncio.Queue` is created) in **both** classes:
+  - `src/mab73_connection_pool/classes/sync_conn_pool.py:42-58`
+  - `src/mab73_connection_pool/classes/async_conn_pool.py:43-59`
+  Raises `ValueError` for: `max_connections < 1`, `min_connections < 0`,
+  `min_connections > max_connections`, `ping_timeout < 0`, `close_timeout < 0`,
+  `max_waiting_time < 0`, and (per Mark's Comment) `standby_time < 0` / `max_lifetime < 0`.
+  `standby_time` and `max_lifetime` are guarded with `is not None` so `None` (and `0`) still
+  disable the standby / max-lifetime checks as before (both are used via truthiness checks in
+  `_keepalive` / `_ensure_alive_conn`).
+- **Verification:**
+  - New regression tests (all PASS with the fix; the invalid-parameter cases raise
+    `ValueError` at construction, the `None`/`0` cases construct cleanly):
+    - `tests/unit/test_sync_pool.py::test_init_invalid_parameters_raise_value_error` (9 cases)
+    - `tests/unit/test_sync_pool.py::test_init_none_standby_and_max_lifetime_allowed`
+    - `tests/unit/test_sync_pool.py::test_init_zero_standby_and_max_lifetime_allowed`
+    - `tests/unit/test_async_pool.py::test_init_invalid_parameters_raise_value_error` (9 cases)
+    - `tests/unit/test_async_pool.py::test_init_none_standby_and_max_lifetime_allowed`
+    - `tests/unit/test_async_pool.py::test_init_zero_standby_and_max_lifetime_allowed`
+  - Manual check: each invalid combination raises the expected `ValueError` in both classes;
+    `standby_time=None, max_lifetime=0` constructs cleanly in both.
+  - Full unit suite (`.venv/bin/python -m pytest tests/unit -q`) → **92 passed**.
 - **Level:** Class
 - **Parity ref:** PAR-037
 - **File / line:**
@@ -786,21 +965,36 @@ Source of truth for debugging progress across sessions.
   ```
   Apply identically to both classes. Consider whether `standby_time` and `max_lifetime`
   need non-negative validation (currently `None` disables; negative would be nonsensical).
+- **Mark's Comment:** Implement proposed fix. Also add non negative validation for standby_time and max_lifetime.
 
 ### BUG-019 — Supplementary / waited connections are not ping-validated on acquire
 
-- **Status:** OPEN
+- **Status:** RESOLVED (verified)
+- **Fix applied:** Added `conn_itm = self._ensure_alive_conn(conn_itm=conn_itm)` to both the
+  supplementary and waited paths in `man_acquire_conn` in both classes:
+  - `sync_conn_pool.py:508` — supplementary path (after dict creation)
+  - `sync_conn_pool.py:522` — waited path (after `get(timeout=...)`)
+  - `async_conn_pool.py:444` — supplementary path (after dict creation)
+  - `async_conn_pool.py:458` — waited path (after `get(timeout=...)`)
+- **Verification:**
+  - New regression tests (all PASS with the fix; the supplementary test FAILS without it —
+    confirmed by temporarily removing the fix line, where the dead connection was handed to
+    the caller with no replacement created → `len(created_connections) == 2` instead of 3):
+    - `tests/unit/test_sync_pool.py::test_acquire_supplementary_connection_is_ping_validated`
+    - `tests/unit/test_sync_pool.py::test_acquire_waited_connection_is_ping_validated`
+    - `tests/unit/test_async_pool.py::test_async_acquire_supplementary_connection_is_ping_validated`
+    - `tests/unit/test_async_pool.py::test_async_acquire_waited_connection_is_ping_validated`
+  - Full unit suite (`.venv/bin/python -m pytest tests/unit -q`) → **96 passed** (was 92).
 - **Level:** Class
 - **Parity ref:** PAR-039
 - **File / line:**
-  - `src/mab73_connection_pool/classes/sync_conn_pool.py:417-437`
-  - `src/mab73_connection_pool/classes/async_conn_pool.py:421-441`
+  - `src/mab73_connection_pool/classes/sync_conn_pool.py:508,522`
+  - `src/mab73_connection_pool/classes/async_conn_pool.py:444,458`
 - **Severity:** Medium (a dead connection can be loaned to the caller)
 - **Symptom:** `_ensure_alive_conn` (age + ping check) runs only on the `get_nowait()`
   success path (the fast path where a connection is immediately available from the pool).
-  Connections created as **supplementary** (queue empty, under max — lines 418-424 sync /
-  422-428 async) or obtained via the **timed `get()` wait** (lines 426-437 sync /
-  429-441 async) are handed to the caller without any liveness check.
+  Connections created as **supplementary** (queue empty, under max) or obtained via the
+  **timed `get()` wait** are handed to the caller without any liveness check.
 - **Code (defective — sync, representative):**
   ```python
   # sync_conn_pool.py:413-437
@@ -834,7 +1028,7 @@ Source of truth for debugging progress across sessions.
 - **Class-level concern:** The acquire path does not guarantee that the returned connection
   is alive. The class contract (implied by `_ensure_alive_conn`'s existence) suggests all
   acquired connections should be validated.
-- **Proposed fix (NOT applied — awaiting authorisation):** Apply `_ensure_alive_conn` to
+- **Proposed fix (APPLIED — see "Fix applied" above):** Apply `_ensure_alive_conn` to
   the waited path (and optionally the supplementary path):
   ```python
   else:
@@ -844,6 +1038,149 @@ Source of truth for debugging progress across sessions.
   For the supplementary path, validation is optional (fresh connection) but provides
   defence-in-depth against custom factory implementations that return non-fresh
   connections. Apply to both classes.
+
+- **Mark's Comment:** Implement proposed fix.
+
+### BUG-020 — Async `_keepalive` post-ping `CancelledError` swallowed: connection leak + task does not exit
+
+- **Status:** RESOLVED (verified)
+- **Fix applied (per Mark's Comment — Option 3, best-effort close + re-raise):**
+  `async_conn_pool.py:333-341` — replaced the inner `except asyncio.CancelledError: pass`
+  (post-ping block) with a best-effort close followed by a re-raise:
+  ```python
+  except asyncio.CancelledError:
+      # Best-effort close so the connection (already removed from the
+      # pool) is not leaked, then re-raise so the outer handler logs the
+      # clean cancellation and the task exits promptly.
+      try:
+          await asyncio.shield(self._connection_close(conn=conn_itm['conn']))
+      except (asyncio.CancelledError, Exception):
+          pass  # best-effort; if close fails or re-cancelled, proceed
+      raise
+  ```
+  The `asyncio.shield` lets the close run to completion even if the task is re-cancelled;
+  the inner `try/except` swallows a close failure or re-cancellation so it never masks the
+  re-raise. The `raise` propagates the `CancelledError` to the outer handler
+  (`async_conn_pool.py:349`, log `10910`) so the task exits cleanly and the `finally`
+  block (`10911`) runs.
+- **Verification:**
+  - New regression test `tests/unit/test_async_pool.py::test_async_keepalive_postping_cancellation_closes_conn_and_exits`
+    PASSES with the fix and FAILS without it (confirmed by temporarily reverting the fix:
+    `conn.closed is False` — the connection was leaked — and the keepalive task kept
+    looping so the bounded `asyncio.wait_for(..., timeout=2.0)` timed out at ~2.0 s).
+    With the fix the task exits promptly, `conn.closed is True`, and the `10910`/`10911`
+    logs are emitted.
+  - Full unit suite (`.venv/bin/python -m pytest tests/unit -q`) → **97 passed** (was 96).
+- **Level:** Class
+- **Parity ref:** PAR-003
+- **File / line:** `src/mab73_connection_pool/classes/async_conn_pool.py:333-341`
+- **Severity:** Low (narrow race window; requires cancellation to land during one of three specific `await` calls in the post-ping block)
+- **Symptom:** In the async pool, the post-ping block (lines 308–317) is responsible for either pinging a connection, closing it (if the pool is full), or returning it to the pool via `await self._connection_pool.put(conn_itm)`. By the time this block executes, the connection has already been removed from the pool at line 262 (`get_nowait()`). If `task.cancel()` is called during any of the `await` points in this block (the ping, the close, or the put), the `CancelledError` is raised and silently swallowed by `except asyncio.CancelledError: pass` (line 318–319). The connection in `conn_itm` is now in limbo — removed from the pool, not closed, not returned — a resource leak. Critically, because the cancellation is consumed (not re-raised), the task does **not** exit; the for-loop continues, `self._keepalive_task.cancelled()` at line 257 returns `False` (the task is still running, not completed), and the keepalive task keeps operating on a pool that `_close_pool` is simultaneously draining. This can cause `_close_pool`'s `await asyncio.wait_for(self._keepalive_task, timeout=self._close_timeout)` (line 160) to time out, logging warning 10802 and proceeding with the task still alive in the background.
+- **Code (defective):**
+  ```python
+  # async_conn_pool.py:308-319
+  try:
+      if conn_itm.get('used_at', 0) + self._ping_interval < time.time():
+          conn_itm['conn'] = await self._ping_check(conn_itm['conn'])
+          conn_itm['used_at'] = time.time()
+      if conn_itm['conn']:
+          if self._connection_pool.full() or self._min_connections < 1:
+              self._logger.warning('10908: Connection pool is full, conn dropped')
+              await self._connection_close(conn=conn_itm['conn'])
+          else:
+              await self._connection_pool.put(conn_itm)
+  except asyncio.CancelledError:
+      pass  # <-- BUG: swallows cancellation, connection leaked, task does not exit
+  ```
+- **Parity evidence (sync, correct):**
+  ```python
+  # sync_conn_pool.py:305-315
+  try:
+      if conn_itm.get('used_at', 0) + self._ping_interval < time.time():
+          conn_itm['conn'] = self._ping_check(conn_itm['conn'])
+          conn_itm['used_at'] = time.time()
+      if conn_itm['conn']:
+          if self._connection_pool.full() or self._min_connections < 1:
+              loop_logger.warning('20908: Connection pool is full, conn dropped')
+              self._connection_close(conn=conn_itm['conn'])
+          else:
+              with self._thread_lock:
+                  self._connection_pool.put(conn_itm)
+  except Exception as error:
+      ...
+  ```
+  The sync version has no equivalent problem because `threading.Event` is a cooperative stop signal: the thread cannot be interrupted mid-statement, so the post-ping block always completes (connection is put back or closed), and the thread exits at the next `self._keepalive_stop_event.is_set()` check (line 252). The sync `finally` block (line 331) guarantees the "stopped" log regardless of exit path.
+- **Root cause:** The `except asyncio.CancelledError: pass` at line 318 was likely added to prevent the `CancelledError` from being caught by the `except Exception` handler at line 320. However, `CancelledError` inherits from `BaseException` in Python 3.9+, so it would not match `Exception` anyway — the handler is redundant for that purpose. The real intent was probably to allow a clean task exit, but the `pass` achieves the opposite: it keeps the task alive and leaks the connection.
+- **Impact:**
+  - **Resource leak:** The connection is removed from the pool, not closed, not returned. Its socket will eventually be GC'd, but until then it occupies a connection slot on the target service.
+  - **Task does not exit:** The keepalive task continues operating on a pool that `_close_pool` is draining, creating a race condition.
+  - **`_close_pool` timeout:** The `await asyncio.wait_for(self._keepalive_task, timeout=self._close_timeout)` at line 160 can time out (warning 10802), and `_close_pool` proceeds with the task still alive in the background.
+  - **Without the inner handler:** The `CancelledError` would propagate to the outer `except asyncio.CancelledError` at line 334, log "10910: cancelled cleanly," and exit the task immediately. The connection would still be leaked, but the shutdown would be clean and the task would not race with pool close.
+- **Class-level concern:** Violates the class resource-management invariant that every connection is either in the pool, loaned, or closed. Also violates the shutdown invariant that the keepalive task exits promptly on cancellation.
+- **Proposed fix (APPLIED — see "Fix applied" above):** Implement Option 3 (Best-effort close + re-raise). Replace the `pass` with a best-effort `await asyncio.shield(self._connection_close(conn=conn_itm['conn']))` (wrapped in its own try/except to handle re-cancellation), then `raise` to let the outer handler at line 334 catch it and exit cleanly:
+  ```python
+  except asyncio.CancelledError:
+      try:
+          await asyncio.shield(self._connection_close(conn=conn_itm['conn']))
+      except (asyncio.CancelledError, Exception):
+          pass  # best-effort; if close fails or re-cancelled, log and proceed
+      raise  # re-raise to let outer handler (line 334) catch and exit cleanly
+  ```
+  This ensures the connection is not leaked, allows the outer handler to log the clean cancellation, and prevents the `_close_pool` timeout race.
+- **Mark's Comment:** Implement Proposed fix - Best-effort close + re-raise.
+
+
+### BUG-021 — Sync `_keepalive` uses a separate logger identity (observability inconsistency)
+
+- **Status:** RESOLVED (verified)
+- **Fix applied (per Mark's Comment — implement proposed fix):** Removed the separate
+  logger `loop_logger = AppLogger(f"{__name__}_keepalive")` (`sync_conn_pool.py:267`) and
+  replaced all `loop_logger` references within `_keepalive` with `self._logger`, matching
+  the async class. Affected lines: 267 (removed), 268, 274, 278, 289, 294, 303, 337, 347,
+  365. The `AppLogger` import is retained (still used at `sync_conn_pool.py:69` for
+  `self._logger`).
+- **Verification:**
+  - New regression test `tests/unit/test_sync_pool.py::test_keepalive_uses_class_logger_not_separate_logger`
+    PASSES with the fix and FAILS without it (confirmed by temporarily reverting the first
+    log line to a separate `loop_logger`, where `self._logger` captured no keepalive
+    messages → `assert any("20901" in m ...)` failed).
+  - `grep loop_logger src/mab73_connection_pool/classes/sync_conn_pool.py` → no matches.
+  - Full unit suite (`.venv/bin/python -m pytest tests/unit -q`) → **98 passed**.
+- **Level:** Class
+- **Parity ref:** PAR-020
+- **File / line:** `src/mab73_connection_pool/classes/sync_conn_pool.py:242` (and all `loop_logger` references within `_keepalive`: lines 243, 249, 253, 264, 269, 278, 311, 332)
+- **Severity:** Low (observability inconsistency; no functional impact)
+- **Symptom:** The sync `_keepalive` method creates a separate logger `AppLogger(f"{__name__}_keepalive")` (line 242) and uses it for all log messages within the method. All other methods in the sync class use `self._logger`. This means sync keepalive log lines carry a different logger name (`mab73_connection_pool.classes.sync_conn_pool_keepalive`) than every other sync pool line (`mab73_connection_pool.classes.sync_conn_pool`). The async class uses `self._logger` throughout `_keepalive`, confirming the separate logger is not a requirement of the keepalive pattern.
+- **Code (defective):**
+  ```python
+  # sync_conn_pool.py:240-243
+  def _keepalive(self):
+      #Sends periodic pings to prevent idle timeouts
+      loop_logger = AppLogger(f"{__name__}_keepalive")  # <-- separate logger
+      loop_logger.info('20901: Connection pool keep alive loop active.')
+  ```
+  All subsequent log calls within `_keepalive` use `loop_logger` (lines 249, 253, 264, 269, 278, 311, 332).
+- **Parity evidence (async, correct):**
+  ```python
+  # async_conn_pool.py:244-246
+  async def _keepalive(self):
+      #Sends periodic pings to prevent idle timeouts
+      self._logger.info('10901: Connection pool keep alive loop active.')
+  ```
+  The async version uses `self._logger` throughout `_keepalive`.
+- **Root cause:** The separate logger was likely added to separate keepalive log messages under a distinct logger name for filtering. It is not a thread-safety requirement — Python's `logging.Logger` is already thread-safe (uses an internal `threading.RLock` in `_log()`). The async version confirms the separate logger is not a requirement of the keepalive pattern itself.
+- **Impact:**
+  - **Log filtering:** Keepalive messages appear under a different logger name. An operator configuring a filter by logger name must target the `*_keepalive` name rather than the class name.
+  - **Correlation:** All other pool operations log under the class-name logger; keepalive logs are in a separate channel. Minor inconsistency.
+  - **No functional bug:** No data loss, no missed logs, no race condition. The only cost is a second `StreamHandler` and a slightly different log-line prefix.
+- **Proposed fix (APPLIED — see "Fix applied" above):** Remove the separate logger and use `self._logger` throughout `_keepalive`, matching the async class:
+  ```python
+  def _keepalive(self):
+      #Sends periodic pings to prevent idle timeouts
+      self._logger.info('20901: Connection pool keep alive loop active.')
+  ```
+  Replace all `loop_logger` references within `_keepalive` with `self._logger`.
+- **Mark's Comment:** Implement Proposed fix.
 
 ---
 
@@ -896,7 +1233,7 @@ Class-level concerns examined for each class:
 - Configuration invariants (constructor parameter relationships)
 - Inter-method state consistency
 
-Findings: BUG-007 … BUG-019 (all OPEN, no code changes made).
+Findings: BUG-007 … BUG-021 (all OPEN, no code changes made).
 
 Items examined and found consistent (no defect):
 - `_ensure_alive_conn` (both classes): correctly closes old connection before replacement.
@@ -923,7 +1260,7 @@ Items examined and found consistent (no defect):
 - BUG-004 fix verified on Python 3.14 only; no 3.11 interpreter was available to execute
   (fix uses inner double quotes, valid on all versions).
 - All function-level findings resolved.
-- Class-level findings BUG-007 … BUG-019 are OPEN (no code changes made per user
+- Class-level findings BUG-007 … BUG-021 are OPEN (no code changes made per user
   instruction). Module-level and project-level phases not yet started.
-- PAR-003 (async keepalive `CancelledError` handler) and PAR-020 (sync keepalive separate
-  logger) have detailed analyses added to `PARITY.md` for Mark's determination.
+- PAR-003 (async keepalive `CancelledError` handler) logged as BUG-020 (OPEN).
+- PAR-020 (sync keepalive separate logger) logged as BUG-021 (OPEN).

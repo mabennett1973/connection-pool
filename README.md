@@ -228,9 +228,9 @@ python -m build
 
 ### Test Structure
 
-- **Unit tests** (`tests/unit/`): 53 tests covering pool logic with fake connections
-  - 26 synchronous pool tests
-  - 27 asynchronous pool tests
+- **Unit tests** (`tests/unit/`): 98 tests covering pool logic with fake connections
+  - 52 synchronous pool tests
+  - 46 asynchronous pool tests
 - **Integration tests** (`tests/integration/`): 14 tests against a real Quart WebSocket test server
   - 7 synchronous pool tests
   - 7 asynchronous pool tests

@@ -74,7 +74,7 @@ Key structural differences between the two:
 | Keepalive | daemon `threading.Thread`, stopped via `threading.Event` | `asyncio.Task`, stopped via cancellation |
 | Context manager | `__enter__` / `__exit__` | `__aenter__` / `__aexit__` |
 | `start` / `stop` | synchronous | `async` |
-| `check_pool_open()` | not present | `async` method |
+| `check_pool_open()` | sync method | `async` method |
 
 Constructor defaults and the `_connection_factory` signature are identical in both
 classes (see §5.1 and §11).
@@ -142,7 +142,7 @@ attributes prefixed with `_`) is internal and may change without notice.
 | `stop()` | sync | `async` | Shut the pool down: stop keepalive, close all pooled and loaned connections, clear state. |
 | `__enter__` / `__exit__` | — | — | Sync context manager; calls `start()` / `stop()`. |
 | `__aenter__` / `__aexit__` | — | — | Async context manager; calls `start()` / `stop()`. |
-| `check_pool_open()` | — | `async` | (Async only) Returns `True` if the pool is open (not closed); `False` once `stop()`/`_close_pool` has begun. Does not check the connection count. |
+| `check_pool_open()` | sync | `async` | Returns `True` if the pool is open (not closed); `False` once `stop()`/`_close_pool` has begun. Does not check the connection count. |
 
 ### 4.2 Connection acquisition
 
@@ -170,7 +170,7 @@ attributes prefixed with `_`) is internal and may change without notice.
 | `_ping_interval`, `_ping_timeout`, `_close_timeout` | Timing configuration (seconds). |
 | `_standby_time`, `_max_lifetime`, `_max_waiting_time` | Optional idle/lifetime/waiting limits. |
 | `_connection_pool` | The underlying `Queue`. |
-| `_loaned_connections` | Dict of `id(conn) → conn` for connections currently checked out. |
+| `_loaned_connections` | Dict of `id(conn) → conn_itm` (a dict holding the connection and its `create_at`/`used_at` timestamps) for connections currently checked out. |
 | `_closed_pool` | `True` once `stop()`/`_close_pool` begins (set before the keepalive worker is stopped and before `_preclose_actions` runs); `False` while the pool is open. |
 | `_keepalive_stop_event` / `_keepalive_task` | Keepalive worker handle (thread event / asyncio task). |
 
@@ -199,8 +199,9 @@ Closes a connection.
 - **Sync:** `def _connection_close(self, conn)`
 - **Async:** `async def _connection_close(self, conn)`
 
-Default is a no-op. Called during pool shutdown, when returning a dead connection, and when
-closing standalone connections.
+The default implementation calls `conn.close()` (async: `await conn.close()`) when `conn` is
+not `None`, ignoring any exception the close raises. Called during pool shutdown, when
+returning a dead connection, and when closing standalone connections.
 
 ### 5.3 `_conn_processor`
 
@@ -256,15 +257,17 @@ rather than putting it back in the queue — the correct behaviour during shutdo
 ### 6.1 Construction
 
 `__init__` stores the configuration, sets `_closed_pool = True`, initialises
-`_loaned_connections = {}`, and exposes any extra keyword arguments as `self._<name>` — but
-only if that attribute does not already exist on the instance (so internal state can never be
-accidentally overwritten by a keyword argument).
+`_loaned_connections = {}`, and exposes any extra keyword arguments as `self._<name>`. The
+guard is `if not hasattr(self, key)`, which checks the **un-underscored** name; because the
+internal state uses underscore-prefixed names, this does not actually protect internal
+attributes — a keyword argument such as `logger=...` would still set `_logger`.
 
 ### 6.2 Pool start (`start` / `_init_pool`)
 
-1. Create the bounded queue (`maxsize=max_connections`).
-2. Create `min_connections` connections via `_connection_factory`, running `_conn_processor`
-   on each, and put them in the queue.
+1. Close any existing pool state (the bounded queue itself was created in `__init__`).
+2. Create `min_connections` connections via `_connection_factory` and put them in the queue.
+   (The default `_connection_factory` implementation runs `_conn_processor` on each new
+   connection before returning it.)
 3. If any creation fails, raise `ConnectionPoolError` (sync `20702` / async `10702`).
 4. Start the keepalive worker (only if `ping_interval` is an `int` and `> 0`).
 
@@ -291,8 +294,8 @@ connection, decides whether to keep, replace, or close it:
 
 - *Sync* loops with `while not self._keepalive_stop_event.wait(self._ping_interval)`, so the
   wait is interruptible by setting the event in `stop()`.
-- *Async* loops with `while True: await asyncio.wait_for(asyncio.sleep(self._ping_interval),
-  timeout=self._ping_interval + 2)` and relies on the task being cancelled in `stop()`.
+- *Async* loops with `while True: await asyncio.sleep(self._ping_interval)` and relies on the
+  task being cancelled in `stop()`.
 
 ### 6.4 Acquire (`man_acquire_conn`)
 
@@ -302,33 +305,40 @@ connection, decides whether to keep, replace, or close it:
 2. Try a non-blocking `get_nowait()` from the queue; if a connection is obtained, run
    `_ensure_alive_conn` on it (see §7.2) and return it.
 3. If the queue is empty and the pool is below `max_connections`, create a **supplementary**
-   connection via `_connection_factory` + `_conn_processor` and return it.
+   connection via `_connection_factory`, run `_ensure_alive_conn` on it (see §7.2), and return
+   it.
 4. If the queue is empty and the pool is at `max_connections`, wait up to
-   `max_waiting_time` seconds for a connection to be returned:
+   `max_waiting_time` seconds for a connection to be returned, then run `_ensure_alive_conn`
+   on it:
    - On timeout, raise `ConnectionPoolError` (sync `21304` / async `11304`).
    - On any other exception, raise `ConnectionPoolError` (sync `21305` / async `11305`).
 5. Record the connection in `_loaned_connections` and update `_last_conn_used`.
 
 ### 6.5 Relinquish (`man_relinquish_conn`)
 
-Removes the connection from `_loaned_connections` and puts it back in the queue. If the queue
-is full (or, in the async case, if putting it back raises), the connection is closed instead.
+Removes the connection from `_loaned_connections` and puts it back in the queue. The connection
+is closed instead of returned when the pool is already closed, when the queue is full, or when
+`min_connections < 1`. If the connection is not present in `_loaned_connections` (for example a
+double relinquish), it is closed rather than leaked; a close failure is logged (sync `21406` /
+async `11406`) but not raised.
 
 ### 6.6 Standalone connection (`get_standalone_connection`)
 
-Creates a connection via `_connection_factory` + `_conn_processor` that is **not** added to the
-pool or tracked as loaned. On exit, `_connection_close` is called. If the factory fails,
-raises `ConnectionPoolError` (sync `21501` / async `11501`).
+Creates a connection via `_connection_factory` that is **not** added to the pool or tracked as
+loaned. On exit, `_connection_close` is called. If the factory fails, raises
+`ConnectionPoolError` (sync `21501` / async `11501`).
 
 ### 6.7 Pool stop (`stop` / `_close_pool`)
 
 1. Set `_closed_pool = True`.
-2. Stop the keepalive worker (sync: set the stop event; async: cancel the task, waiting up to
-   `close_timeout`).
+2. Stop the keepalive worker (sync: set the stop event and join the thread up to
+   `close_timeout`, logging a warning if it is still alive; async: cancel the task, waiting up
+   to `close_timeout`).
 3. Run `_preclose_actions`.
-4. Close every pooled connection (async: each close is wrapped in `asyncio.wait_for` with
-   `close_timeout`; a timeout is logged and the connection is skipped).
-5. Close every loaned connection.
+4. Close every pooled connection. Each close is bounded by `close_timeout` (async:
+   `asyncio.wait_for`; sync: a helper thread joined with a timeout); a timeout is logged and
+   the connection is skipped.
+5. Close every loaned connection (each also bounded by `close_timeout`).
 6. Clear the queue and `_loaned_connections`.
 
 Errors during close are **constructed but not raised** (see §8.2), so shutdown always
@@ -340,7 +350,7 @@ completes even if individual connections fail to close.---
 
 `_ping_check(conn)` validates a connection and replaces it if it is dead:
 
-1. Call `_perform_ping(conn)`.
+1. Call `_perform_ping(conn)` (bounded by `ping_timeout`).
 2. Interpret the result:
    - Falsy → failure.
    - A `dict` with `http_rspns_code` where the code is `> 299` → failure.
@@ -348,28 +358,33 @@ completes even if individual connections fail to close.---
 3. On success, return the connection unchanged.
 4. On failure:
    - Close the old connection via `_connection_close`.
-    - Create a replacement via `_connection_factory` (both pass the failing
-      `http_rspns_code`) and run `_conn_processor`.
-   - Validate the replacement with a ping.
-   - If the replacement pings OK, return it; otherwise raise `ConnectionError`
-     (`'Connection ping test failure, unable to replace connection'`).
+   - Create a replacement via `_connection_factory` (passing the failing `http_rspns_code`).
+   - Validate the replacement with a ping (bounded by `ping_timeout`).
+   - If the replacement pings OK, return it; otherwise close the replacement and raise
+     `ConnectionError` (`'Connection ping test failure, unable to replace connection'`).
 
 ### 7.2 Ensure-alive (`_ensure_alive_conn`)
 
-`_ensure_alive_conn(conn)` is the entry point used when a connection is handed out. It:
+`_ensure_alive_conn(conn_itm)` is the entry point used when a connection is handed out. It:
 
-1. If `max_lifetime` is set and the connection is older than `max_lifetime * 0.9`
-   (the 90% "aging threshold"), proactively replace it via `_ping_check`.
-2. Otherwise, run `_ping_check` anyway (which pings and replaces on failure).
-3. If replacement fails, the original exception is re-raised.
+1. Marks the connection for replacement if `max_lifetime` is set and the connection is older
+   than `max_lifetime * 0.9` (the 90% "aging threshold").
+2. Pings the connection (bounded by `ping_timeout`); if the ping fails, the connection is
+   marked for replacement.
+3. If the connection is marked for replacement: close the old connection, create a replacement
+   via `_connection_factory`, and ping it (bounded by `ping_timeout`). If the replacement's
+   ping fails, the replacement is closed and the original exception is re-raised; otherwise the
+   new connection is returned.
+4. Otherwise, the connection is returned unchanged (with its `used_at` timestamp refreshed).
 
 The net effect is that a connection is only ever handed out after a successful liveness
 check, and connections approaching their maximum lifetime are refreshed early.
 
 ### 7.3 Loan tracking
 
-`_loaned_connections` is a dict keyed by `id(conn)` mapping to the connection object. It is
-populated in `man_acquire_conn` and cleared in `man_relinquish_conn` and during `stop()`.
+`_loaned_connections` is a dict keyed by `id(conn)` mapping to the `conn_itm` dict (which
+holds the connection and its `create_at`/`used_at` timestamps). It is populated in
+`man_acquire_conn` and cleared in `man_relinquish_conn` and during `stop()`.
 During shutdown, any connections still present in `_loaned_connections` are treated as
 "loaned" and closed explicitly (logged with the loaned-connection warning codes).
 
@@ -389,8 +404,9 @@ The hundreds digit groups the operation:
 
 | Range | Operation |
 |---|---|
-| `x01xx` | Initialisation / context entry |
-| `x02xx` | Context exit |
+| `x01xx` | Initialisation |
+| `x02xx` | Context entry |
+| `x03xx` | Context exit |
 | `x07xx` | Pool start / establishment |
 | `x08xx` | Pool close / keepalive shutdown |
 | `x09xx` | Keepalive loop (logging only) |
@@ -454,9 +470,10 @@ want to catch *all* connection failures should catch `ConnectionError` (which
 
 ## 9. Logging
 
-Both pools use `mab73_applogger.AppLogger` for structured logging. Each log call carries an
-`extra` dict with an `errorCode` (the codes listed above) and contextual parameters such as
-`connectionId`, `poolSize`, `loanedCount`, `elapsed`, and `remaining`.
+Both pools use `mab73_applogger.AppLogger` for logging. Each log message carries the
+operation's error code as a numeric prefix in the message string (for example
+`'20101: Connection pool init OK.'`); some messages also embed contextual values inline, such
+as the pool size or a connection id.
 
 Log levels used:
 
@@ -466,8 +483,9 @@ Log levels used:
 - `error` / `critical` — emitted by `ConnectionPoolError` construction when a logger is
   configured (see §8.2).
 
-The logger is obtained via `AppLogger(__name__)`, so log records are namespaced under the
-module name.---
+The logger is obtained via `AppLogger(self._class_name)`, so log records are namespaced under
+the pool's class name (the concrete class in use). Both pools use a single logger for all
+operations, including the keepalive worker.---
 
 ## 10. Concurrency Model
 
@@ -476,7 +494,10 @@ module name.---
 - The queue (`queue.Queue`) is itself thread-safe.
 - A `threading.Lock` guards the critical sections that mutate `_loaned_connections` and
   check/adjust pool size, so concurrent acquire/relinquish from multiple threads is safe.
-- The keepalive worker is a **daemon thread**, so it will not prevent interpreter shutdown.
+- The keepalive worker is a **daemon thread**, so it will not prevent interpreter shutdown. It
+  returns connections to the pool with a non-blocking `put_nowait` (rather than a blocking
+  `put`) so it never stalls while holding the lock; if the queue is full it closes the
+  connection instead.
 - `man_acquire_conn` blocks (up to `max_waiting_time`) when the pool is exhausted, using the
   queue's blocking `get` with a timeout.
 
@@ -504,12 +525,18 @@ Constructor parameters (identical names and defaults in both classes):
 | `min_connections` | `int` | 3 | 3 | Created at start; not topped up after standby closes (recreated on demand). |
 | `max_connections` | `int` | 6 | 6 | Queue `maxsize`; also the cap on supplementary creation. |
 | `ping_interval` | `int` | 120 | 120 | Keepalive period in seconds. `0` (or non-`int`) disables keepalive. |
-| `ping_timeout` | `int` | 5 | 5 | Passed to ping waits where applicable. |
-| `close_timeout` | `int` | 5 | 5 | Bounds close operations (async wraps each close in `wait_for`). |
+| `ping_timeout` | `int` | 5 | 5 | Bounds every ping operation (async via `wait_for`; sync via a helper thread joined with a timeout). |
+| `close_timeout` | `int` | 5 | 5 | Bounds close operations and the keepalive shutdown wait (async via `wait_for`; sync via a helper thread joined with a timeout). |
 | `standby_time` | `int \| None` | 600 | 600 | If set, close pooled connections when the pool is idle this long. |
 | `max_lifetime` | `int \| None` | 300 | 300 | If set, replace connections older than this (refresh at 90%). |
 | `max_waiting_time` | `int` | 500 | 500 | Max seconds to wait for a connection when exhausted. |
 | `**kwargs` | — | — | — | Exposed as `self._<name>` if not already an attribute. |
+
+> **Validation.** The constructor validates its parameters and raises `ValueError` for invalid
+> configurations: `max_connections < 1`, `min_connections < 0`, `min_connections >
+> max_connections`, and a negative `ping_timeout`, `close_timeout`, `max_waiting_time`,
+> `standby_time`, or `max_lifetime`. `standby_time` and `max_lifetime` may be `None` (or `0`)
+> to disable the corresponding keepalive check.
 
 ### 11.1 Tuning guidance
 
@@ -548,14 +575,14 @@ The test suite lives under `tests/` and is split into unit and integration tiers
 
 ### 13.1 Unit tests (`tests/unit/`)
 
-- `test_sync_pool.py` — 26 tests for `ConnectionPoolSyncClass`.
-- `test_async_pool.py` — 27 tests for `ConnectionPoolAsyncClass`.
+- `test_sync_pool.py` — 52 tests for `ConnectionPoolSyncClass`.
+- `test_async_pool.py` — 46 tests for `ConnectionPoolAsyncClass`.
 - `fake_connections.py` — in-memory fake connection objects used to exercise pool logic
   without real I/O.
 
 Unit tests cover lifecycle, acquire/relinquish, loan tracking, return-to-pool,
 close-when-min<1, supplementary creation, ping/replacement, keepalive, and error codes.
-They run in ~4.5s.
+They run in ~8s.
 
 ### 13.2 Integration tests (`tests/integration/`)
 
@@ -598,8 +625,15 @@ pytest tests/integration   # integration only (requires the test server deps)
 - **`_connection_factory` signature.** Both factories accept an optional
   `http_rspns_code` (the code returned by a failed ping, passed when replacing a dead
   connection during a ping check).
-- **Package metadata is incomplete.** `pyproject.toml` still has a placeholder `description`,
-  `license = "TBC"`, and empty `keywords`/`classifiers`. The package is not published on PyPI.
+- **Sync ping/close timeouts use helper threads.** The blocking model has no
+  `asyncio.wait_for` equivalent, so the sync pool bounds ping and close operations by running
+  them in a daemon helper thread joined with a timeout (`_perform_ping_with_timeout` /
+  `_perform_close_with_timeout`). A hung ping or close cannot be killed, so if it times out the
+  helper thread lingers for the process lifetime; the caller is unblocked and the operation is
+  treated as failed.
+- **Package metadata.** `pyproject.toml` declares the package description, an
+  `LGPL-3.0-or-later` license, keywords, and classifiers. The package is not yet published on
+  PyPI.
 - **License files.** The `LICENSE` text states LGPL-3.0-or-later; the `LICENSES/` directory
   additionally contains the full GPL-3.0-or-later text. Confirm the intended licensing with
   the maintainer before relying on it.

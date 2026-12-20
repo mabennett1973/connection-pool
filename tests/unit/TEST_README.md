@@ -9,8 +9,8 @@ network, no test server — so they are fast and fully deterministic.
 | File | Purpose |
 |---|---|
 | `fake_connections.py` | Test doubles: `FakeConnection` / `AsyncFakeConnection` (controllable ping/close) and `RecordingSyncPool` / `RecordingAsyncPool` (record factory/close calls, optional factory failure). |
-| `test_sync_pool.py` | 26 tests for the synchronous pool. |
-| `test_async_pool.py` | 27 tests for the asynchronous pool. |
+| `test_sync_pool.py` | 44 test functions (52 cases) for the synchronous pool. `test_init_invalid_parameters_raise_value_error` is parametrised ×9. |
+| `test_async_pool.py` | 38 test functions (46 cases) for the asynchronous pool. `test_init_invalid_parameters_raise_value_error` is parametrised ×9. |
 
 ## Running
 
@@ -42,15 +42,21 @@ network, no test server — so they are fast and fully deterministic.
 
 ## Coverage
 
-Initialisation/kwargs, start (min connections, factory failure → 20702 /
-10702), stop, context manager, acquire/relinquish (loan tracking, return to
-pool, close-when-min<1, supplementary connection, wait-timeout → 21304 /
-11304), `_ping_check` (success, failed ping, falsy response, dict
-`http_rspns_code > 299`, failed replacement), `_ensure_alive_conn` (healthy,
-failed ping, aged, failed replacement), standalone connections (success,
+Initialisation/kwargs, constructor parameter validation (invalid values raise
+`ValueError`; `None`/`0` standby & max-lifetime accepted), start (min
+connections, factory failure → 20702 / 10702), stop, context manager,
+acquire/relinquish (loan tracking, return to pool, close-when-min<1,
+supplementary connection, wait-timeout → 21304 / 11304, unknown-connection
+close and swallowed close-error, ping-validation of supplementary and waited
+connections), `_ping_check` (success, failed ping, falsy response, dict
+`http_rspns_code > 299`, failed replacement closed, hung-ping and close
+timeouts bounded), `_ensure_alive_conn` (healthy, failed ping, aged, failed
+replacement, hung-ping timeout bounded), standalone connections (success,
 factory failure → 21501 / 11501), keepalive (thread/task start-stop, pings
-idle connections, standby closes idle connections), and `check_pool_open`
-(async only).
+idle connections, standby closes idle connections, aged-connection
+replacement closes the old connection, pool-full drop instead of blocking,
+class-logger, async cancellation logging), and `check_pool_open` (sync and
+async).
 
 See `TEST_SPECIFICATION.md` for the detailed behaviour-to-test mapping and
 `TEST_REPORT.md` for the latest execution results.
